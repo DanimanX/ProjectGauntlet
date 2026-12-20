@@ -14,8 +14,8 @@ undefined4 FUN_06016904(int param_1)
   iVar3 = *(int *)(param_1 + 0x38);
   if (iVar3 == 0) {
     puVar2 = (undefined *)(DAT_06016ab0 & **(uint **)(param_1 + 0x10));
-    if (((PTR_DAT_06016ab4 <= puVar2) && (puVar2 < DAT_06016ab8)) ||
-       ((DAT_06016abc <= puVar2 && (puVar2 < DAT_06016ac0)))) {
+    if ((((uint)PTR_DAT_06016ab4 <= (uint)puVar2) && ((uint)puVar2 < (uint)DAT_06016ab8)) ||
+       (((uint)DAT_06016abc <= (uint)puVar2 && ((uint)puVar2 < (uint)DAT_06016ac0)))) {
       iVar3 = 3;
     }
   }

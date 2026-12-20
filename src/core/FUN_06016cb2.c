@@ -1,24 +1,23 @@
 /* ROM 0x06016CB2  FUN_06016cb2  size=0x36 */
 // @func 0x06016CB2 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06016cb2(int param_1, int param_2)
+struct obj_16cb2 {
+    u8 pad[84];
+    s32 f54;
+    s32 f58;
+};
 
+extern s32 FUN_06017484(struct obj_16cb2 *p, s32 max_val, s32 flag);
+
+void FUN_06016cb2(struct obj_16cb2 *p, s32 max_val)
 {
-  undefined *puVar1;
-  int iVar2;
-  
-  puVar1 = PTR_FUN_06016e18;
-  *(int *)(param_1 + 0x54) = param_2;
-  iVar2 = (*(code *)puVar1)(param_1,DAT_06016e14,0);
-  if (iVar2 < 0) {
-    iVar2 = 0;
-  }
-  if (iVar2 < param_2) {
-    param_2 = iVar2;
-  }
-  *(int *)(param_1 + 0x58) = param_2;
-  return;
+    s32 v;
+
+    p->f54 = max_val;
+    v = FUN_06017484(p, 0x7FFFFFFF, 0);
+    if (v < 0) {
+        v = 0;
+    }
+    p->f58 = (v < max_val) ? v : max_val;
 }

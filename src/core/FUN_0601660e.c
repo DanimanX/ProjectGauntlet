@@ -21,7 +21,7 @@ void FUN_0601660e(int param_1)
   else {
     iVar3 = *(int *)(*(int *)(param_1 + 0xc) + 8);
   }
-  uVar2 = FUN_06016ad4(param_1,iVar3);
+  uVar2 = (undefined4)FUN_06016ad4(param_1,iVar3);
   *(undefined4 *)(param_1 + 0x10) = uVar2;
   return;
 }

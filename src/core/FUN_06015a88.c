@@ -1,5 +1,5 @@
 /* ROM 0x06015A88  FUN_06015a88  size=0x10 */
-// @func 0x06015A88 DECOMPILED
+// @func 0x06015A88 MATCHING
 #include "ghidra_types.h"
 #include "saturn_hw.h"
 #include "kernel_syms.h"

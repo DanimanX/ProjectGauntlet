@@ -29,8 +29,8 @@ uint FUN_06010c28(void)
     uVar7 = uVar7 & 0xfffffffe;
   } while (*DAT_06010d3c != 0);
   (*(code *)PTR_FUN_06010d54)(0,0,0,0,0);
-  piVar3 = DAT_06010d5c;
-  pcVar2 = DAT_06010d58;
+  piVar3 = (int *)DAT_06010d5c;
+  pcVar2 = (char *)DAT_06010d58;
   do {
     iVar6 = DAT_06010d60;
     if (*pcVar2 == '\0') {

@@ -1,13 +1,12 @@
 /* ROM 0x0601746C  FUN_0601746c  size=0x18 */
 // @func 0x0601746C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_0601746c(int param_1)
+extern void FUN_06017bba(u32 a);
+extern void FUN_06017b60(u32 a);
 
+void FUN_0601746c(u32 *p)
 {
-  (*(code *)PTR_FUN_060174c4)(*(undefined4 *)(param_1 + 4));
-  (*(code *)PTR_FUN_060174d4)(*(undefined4 *)(param_1 + 0xc));
-  return;
+    FUN_06017bba(p[1]);
+    FUN_06017b60(p[3]);
 }

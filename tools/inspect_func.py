@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import saturn_disc  # noqa: E402
 
 DEFAULT_BIN = os.path.join(ROOT, "baserom", "usa", "1ST_READ.BIN")
-BASE = 0x06004000
+BASE = 0x06010000
 
 REGIONS = [
     (0x00000000, 0x00080000, "BIOS"),

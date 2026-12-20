@@ -15,7 +15,7 @@ int FUN_06014110(undefined4 param_1)
   
   iVar1 = FUN_06014074(auStack_18);
   if (iVar1 == 0) {
-    uVar2 = FUN_06013d98();
+    uVar2 = (undefined4)FUN_06013d98();
     iVar3 = FUN_06013f70(uVar2,auStack_18,0);
   }
   else {

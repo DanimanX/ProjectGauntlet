@@ -1,29 +1,22 @@
 /* ROM 0x06012BC0  FUN_06012bc0  size=0x34 */
 // @func 0x06012BC0 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-int FUN_06012bc0(char *param_1, char *param_2, uint param_3)
-
+s32 FUN_06012bc0(const void *s1, const void *s2, u32 n)
 {
-  char cVar1;
-  char cVar2;
-  uint uVar3;
-  
-  if (param_3 == 0) {
-    return 0;
-  }
-  uVar3 = 0;
-  if (param_3 != 0) {
-    do {
-      cVar1 = *param_1;
-      param_1 = param_1 + 1;
-      cVar2 = *param_2;
-      param_2 = param_2 + 1;
-      if (cVar1 != cVar2) break;
-      uVar3 = uVar3 + 1;
-    } while (uVar3 < param_3);
-  }
-  return (uint)(byte)param_1[-1] - (uint)(byte)param_2[-1];
+    const char *p2 = (const char *)s2;
+    const char *p1 = (const char *)s1;
+    u32 i;
+
+    if (n == 0) {
+        return 0;
+    }
+    i = 0;
+    while (i < n) {
+        if (*p1++ != *p2++) {
+            break;
+        }
+        i++;
+    }
+    return (s32)(u8)*(p1 - 1) - (s32)(u8)*(p2 - 1);
 }

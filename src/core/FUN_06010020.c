@@ -40,38 +40,38 @@ void FUN_06010020(void)
   undefined4 uVar30;
   uint uVar31;
   
-  piVar5 = DAT_06010184;
-  puVar4 = DAT_06010178;
-  puVar3 = DAT_06010170;
-  piVar2 = DAT_0601016c;
-  piVar1 = DAT_06010168;
+  piVar5 = (int *)DAT_06010184;
+  puVar4 = (undefined2 *)DAT_06010178;
+  puVar3 = (undefined4 *)DAT_06010170;
+  piVar2 = (int *)DAT_0601016c;
+  piVar1 = (int *)DAT_06010168;
   *DAT_06010168 = 2;
   *piVar2 = 0;
   *puVar3 = 0;
   *DAT_06010174 = 0;
   *puVar4 = 0;
-  puVar4 = DAT_06010180;
+  puVar4 = (undefined2 *)DAT_06010180;
   *DAT_0601017c = 0;
   *puVar4 = 1;
   *piVar5 = 0;
   *DAT_06010188 = 0;
-  puVar6 = DAT_06010194;
-  puVar3 = DAT_0601018c;
-  *DAT_0601018c = PTR_s_THUNDER_FORCE_V_06019e83_1_06010190;
-  puVar26 = DAT_0601019c;
-  puVar7 = DAT_06010198;
-  *puVar6 = DAT_06010198;
-  puVar3[2] = puVar26;
-  puVar8 = DAT_060101a0;
+  puVar6 = (undefined4 *)DAT_06010194;
+  puVar3 = (undefined4 *)DAT_0601018c;
+  *DAT_0601018c = (u32)PTR_s_THUNDER_FORCE_V_06019e83_1_06010190;
+  puVar26 = (undefined1 *)DAT_0601019c;
+  puVar7 = (undefined1 *)DAT_06010198;
+  *puVar6 = (undefined4)DAT_06010198;
+  puVar3[2] = (undefined4)puVar26;
+  puVar8 = (undefined1 *)DAT_060101a0;
   *puVar7 = 0x30;
   puVar8[1] = 0;
   *puVar8 = 0;
   *puVar26 = 0;
   FUN_06010774();
-  puVar3 = DAT_060101a8;
+  puVar3 = (undefined4 *)DAT_060101a8;
   *DAT_060101a4 = 1;
   *puVar3 = 0;
-  puVar3 = DAT_060101ac;
+  puVar3 = (undefined4 *)DAT_060101ac;
   *DAT_060101ac = 0;
   puVar3[1] = 0;
   puVar3[2] = 0;
@@ -216,12 +216,12 @@ LAB_060102de:
     *piVar1 = 0;
     *piVar2 = 0;
   }
-  pcVar12 = DAT_0601038c;
-  puVar11 = DAT_06010388;
-  puVar7 = DAT_06010384;
-  puVar10 = DAT_06010380;
-  puVar6 = DAT_0601037c;
-  puVar26 = DAT_06010384 + 1;
+  pcVar12 = (code *)DAT_0601038c;
+  puVar11 = (undefined4 *)DAT_06010388;
+  puVar7 = (undefined1 *)DAT_06010384;
+  puVar10 = (undefined4 *)DAT_06010380;
+  puVar6 = (undefined4 *)DAT_0601037c;
+  puVar26 = (undefined1 *)(DAT_06010384 + 1);
 LAB_0601033e:
   do {
     while( true ) {
@@ -268,7 +268,7 @@ LAB_06010640:
     }
     if (iVar22 == -1) {
 LAB_060106bc:
-      *puVar6 = PTR_DAT_06010764;
+      *puVar6 = (undefined4)PTR_DAT_06010764;
       (*(code *)*DAT_06010768)();
       goto LAB_0601033e;
     }
@@ -306,8 +306,8 @@ LAB_06010650:
       if (iVar22 != 3) {
         if (iVar22 == 4) {
           *puVar6 = *(undefined4 *)PTR_PTR_0601074c;
-          *puVar10 = DAT_06010750;
-          *puVar11 = puVar26;
+          *puVar10 = (undefined4)DAT_06010750;
+          *puVar11 = (undefined4)puVar26;
           iVar22 = (*(code *)PTR_FUN_06010758)(*(undefined4 *)puVar18,pcVar12,3,uVar19);
           if (*DAT_06010748 == 0) {
             if (iVar22 != -1) {
@@ -342,7 +342,7 @@ LAB_06010654:
         else if (iVar22 == 5) {
           *puVar6 = *(undefined4 *)PTR_PTR_0601075c;
           iVar22 = (*(code *)PTR_FUN_06010758)(*(undefined4 *)puVar20,pcVar12,0);
-          piVar5 = DAT_06010748;
+          piVar5 = (int *)DAT_06010748;
           if (iVar22 == -1) {
             *piVar1 = 3;
             uVar27 = 0x31;
@@ -378,15 +378,15 @@ LAB_06010484:
         else {
           if (iVar22 != 7) goto LAB_060106bc;
           *puVar6 = *(undefined4 *)PTR_PTR_06010760;
-          *puVar10 = DAT_06010750;
+          *puVar10 = (undefined4)DAT_06010750;
           (*(code *)PTR_FUN_06010758)(*(undefined4 *)puVar21,pcVar12,2,uVar19);
           *piVar1 = 2;
         }
         goto LAB_0601033e;
       }
       *puVar6 = *(undefined4 *)PTR_PTR_06010588;
-      *puVar10 = DAT_0601058c;
-      *puVar11 = puVar26;
+      *puVar10 = (undefined4)DAT_0601058c;
+      *puVar11 = (undefined4)puVar26;
       iVar22 = (*(code *)PTR_FUN_06010570)(*(undefined4 *)puVar16,pcVar12,3,uVar30);
       if (iVar22 != -1) {
         if (iVar22 == 0) {
@@ -408,7 +408,7 @@ LAB_06010484:
       goto LAB_0601033e;
     }
     *puVar6 = *(undefined4 *)PTR_PTR_06010590;
-    *puVar10 = DAT_0601058c;
+    *puVar10 = (undefined4)DAT_0601058c;
     puVar9 = PTR_FUN_06010570;
     *DAT_06010594 = 0;
     iVar22 = (*(code *)puVar9)(*(undefined4 *)puVar17,pcVar12,2,uVar30);

@@ -1,19 +1,23 @@
 /* ROM 0x06011484  FUN_06011484  size=0x2E */
 // @func 0x06011484 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-uint FUN_06011484(void)
+#define G_0601D688 (*(volatile u8 *)0x0601D688)
+#define G_0601D689 (*(volatile u8 *)0x0601D689)
 
+extern void FUN_0601136e(void);
+
+void FUN_06011484(void)
 {
-  uint uVar1;
-  
-  *DAT_06011504 = 0;
-  uVar1 = (uint)*DAT_06011508;
-  if ((uVar1 != 0) && (uVar1 == 1)) {
-    uVar1 = FUN_0601136e();
-    *DAT_06011508 = 2;
-  }
-  return uVar1;
+    G_0601D688 = 0;
+    switch (G_0601D689) {
+    case 0:
+        break;
+    case 1:
+        FUN_0601136e();
+        G_0601D689 = 2;
+        break;
+    case 2:
+        break;
+    }
 }

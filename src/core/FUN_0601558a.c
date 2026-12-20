@@ -15,12 +15,12 @@ void FUN_0601558a(void)
   int *piVar6;
   uint uVar7;
   
-  piVar6 = DAT_0601566c;
-  piVar5 = DAT_06015668;
-  pbVar4 = DAT_06015664;
-  pbVar3 = DAT_06015660;
-  pbVar2 = DAT_06015658;
-  piVar1 = DAT_06015650;
+  piVar6 = (int *)DAT_0601566c;
+  piVar5 = (int *)DAT_06015668;
+  pbVar4 = (byte *)DAT_06015664;
+  pbVar3 = (byte *)DAT_06015660;
+  pbVar2 = (byte *)DAT_06015658;
+  piVar1 = (int *)DAT_06015650;
   for (uVar7 = 0; uVar7 < *pbVar3; uVar7 = uVar7 + 1) {
     *(undefined1 *)((*pbVar4 + 2) * *piVar5 + *piVar6 + uVar7 + 2) =
          *(undefined1 *)(*piVar1 + *pbVar2 * uVar7);

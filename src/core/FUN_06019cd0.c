@@ -1,18 +1,22 @@
 /* ROM 0x06019CD0  FUN_06019cd0  size=0x32 */
 // @func 0x06019CD0 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-uint FUN_06019cd0(uint *param_1, int param_2)
+#ifdef __HITACHI__
+#include <machine.h>
+#else
+static inline s32 get_imask(void) { return 0; }
+static inline void set_imask(s32 mask) { (void)mask; }
+#endif
 
+#define G_0601E918 ((volatile u8 *)0x0601E918)
+
+void FUN_06019cd0(u32 *out, s32 idx)
 {
-  uint uVar1;
-  uint uVar2;
-  uint in_sr;
-  
-  uVar2 = (uint)DAT_06019d02;
-  uVar1 = (uint)DAT_06019d02;
-  *param_1 = (uint)*(byte *)(param_2 + DAT_06019d30);
-  return (in_sr >> 4 & 0xf) << 4 | (in_sr & uVar2 & 0xfff0fff | 0xf0) & uVar1;
+    s32 old_mask;
+
+    old_mask = get_imask();
+    set_imask(15);
+    *out = G_0601E918[idx];
+    set_imask(old_mask);
 }

@@ -38,11 +38,23 @@ The project follows the same closed-loop methodology as
 verification loop, paired with a native PC static SH-2 recompiler and modern
 SDL3/Vulkan Saturn host (`recomp/`).
 
-> **Status: 100.0% of `0KERNEL.BIN` decompiled to C · 0 errors · reproducible SH-2 link · native PC recomp playable.**
+> **Status: 100.0% of `0KERNEL.BIN` decompiled to C · 0 errors in SHC 5.0r32 and GCC · reproducible SH-2 link · `GAME.BIN` analyzed in Ghidra · native PC recomp playable.**
 > Ghidra recovers **283 functions** (`25 622` code bytes) in the Japan boot kernel
-> (`0KERNEL.BIN`, loaded at `0x06010000`); all **283 / 283** (**100.0%**) are written
-> as C in `src/` and compile/link cleanly with **0 errors** under `sh-elf-gcc` into
-> `build/1ST_READ.elf` and `build/1ST_READ.BIN`.
+> (`0KERNEL.BIN`, loaded at `0x06010000`) and **825 functions** (`119 918` code bytes)
+> in `GAME.BIN` (`0x06020000`, exported to [`config/game_symbols.txt`](config/game_symbols.txt)
+> and documented in [`docs/SUBSYSTEMS.md`](docs/SUBSYSTEMS.md)). All **283 / 283**
+> `0KERNEL.BIN` functions compile with **0 errors** under both modern `sh-elf-gcc 13`
+> (`make verify`) and Hitachi **SHC 5.0r32** (`make verify SHC=1`), and `make build`
+> links them reproducibly into `build/1ST_READ.elf` and `build/1ST_READ.BIN`.
+>
+> **Compiler identification ([`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md)):** Fingerprinting
+> all 283 functions of `0KERNEL.BIN` confirms **Hitachi SHC** linked against
+> **`GFS_SBL Version 2.10`** (`r3` is the first scratch register in **57.7%** of functions,
+> **83.9%** of `rts` delay slots are filled, `r14` frame pointers are 0, and
+> `tools/find_tu_bounds.py` recovers **76 translation units** with 1023/1023 pool
+> references inside their own TU). Verified `MATCHING` functions from `src/core/` are
+> also wired into [`recomp/src/machine/decomp_bridge.c`](recomp/src/machine/decomp_bridge.c)
+> and checked block-by-block against the SH-2 interpreter (`fhrun --verify`, **0 divergences**).
 >
 > The native PC recompilation (`recomp/`) statically recompiles `0KERNEL.BIN` plus
 > the major game overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`,
@@ -55,22 +67,17 @@ SDL3/Vulkan Saturn host (`recomp/`).
 <!-- coverage:start -->
 ### Decompilation progress — Thunder Force V
 
-**100.0% decompiled to C · 0 functions verified byte-exact**
+**100.0% decompiled to C · 15 functions verified byte-exact**
 
 `########################################`
 
 | | functions | code bytes | % of code in functions |
 |---|---:|---:|---:|
 | Decompiled to C | 283 / 283 | 25622 / 25622 | **100.0%** |
-| …of which byte-exact (MATCHING) | 0 | 0 | 0.0% |
+| …of which byte-exact (MATCHING) | 15 | 194 | 0.8% |
 | **Remaining** | 0 | 0 | **0.0%** |
 
-> Verified byte-exact is 0 because the original compiler (Cygnus
-> `2.7-96Q3` or Hitachi SHC) is not available; a modern GCC
-> matches the instruction sequence but not the encoding. See
-> [`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md).
-
-Verifier: 1 byte-identical · 216 need review (DIFFERS) · 0 errors.
+Verifier: 15 byte-identical · 102 need review (DIFFERS) · 0 errors.
 <!-- coverage:end -->
 
 ---
@@ -101,7 +108,10 @@ display inside an illustrated **RVR-01 Gauntlet** cockpit HUD whose side panels 
 All host improvements from FireHearth are included out of the box:
 
 - **Native SH-2 Static Recompilation** (`sh2recomp.py`): recompiles `0KERNEL.BIN` and overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`, `S00.BIN`, `S01.BIN`) to C at build time for both Master and Slave SH-2 CPUs.
-- **Full Hi-Res VDP2 Support**: renders Thunder Force V's 704×240 hi-res title/menus and 352×224 gameplay cleanly, with built-in HLE Slave SH-2 boot and `MINIT`/`SINIT` synchronization (no BIOS file required, optional real Saturn BIOS supported).
+- **Full Saturn Hardware Fidelity for Thunder Force V**:
+  - **SCU DSP**: accurate `JMP` 1-instruction branch delay slot and `CT0..CT3` post-increment suppression on explicit D1 writes so 3D polygon models (RVR-01 Gauntlet and carrier ships) transform and render cleanly.
+  - **VDP1 & VDP2**: VBlank Erase (`VBE`) during manual-change VBlank, 704×240 hi-res titles and 352×224 gameplay, and 16.16 fixed-point `RBG0` with `KTCTL` coefficient tables (in both software and Vulkan GPU shaders).
+  - **Dual SH-2 HLE Boot**: built-in Slave SH-2 boot (`CMD_SSHON`, Slave VBR `0x06000400`) and `SINIT`/`MINIT` synchronization (no BIOS required; real Saturn BIOS optional).
 - **GPU Compute Video (SDL_GPU / Vulkan SPIR-V & optional Metal MSL)**: VDP1/VDP2 redrawn at **1×–8×** internal resolution, optional **xBR** upscaler, **HD texture packs** (`textures/<hash>.png`, `--dump-textures DIR`), **CRT** shader, and **FMV smoothing**; automatic software fallback (`--software-video`).
 - **Audio Remaster DSP Engine**: optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter, bass-safe stereo widening, light plate reverb, soft-clipping limiter) loudness-matched to Original SCSP with 20 ms crossfade, plus **CD-DA soundtrack replacement** (`music/trackNN.flac|ogg|wav`).
 - **Modern UX**: 4:3 / Integer / Full Screen / 16:9 Widescreen aspect modes, Fast CD Loading toggle, 10 Save State slots (`F2`/`F4`, `F6`/`F7`), full keyboard + 2-gamepad input rebinding, FPS overlay, and in-app configuration menu (`Esc`/`Tab`).

@@ -1,14 +1,10 @@
 /* ROM 0x06010000  _start  size=0x1A */
 // @func 0x06010000 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 _start(undefined4 param_1, undefined4 param_2)
+extern u32 FUN_06010b44(u32 a, u32 b);
 
+u32 _start(u32 a, u32 b)
 {
-  undefined4 uVar1;
-  
-  uVar1 = (*(code *)PTR_FUN_0601001c)(param_1,param_2,0,0);
-  return uVar1;
+    return FUN_06010b44(a, b);
 }

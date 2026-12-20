@@ -1,21 +1,19 @@
 /* ROM 0x060183DC  FUN_060183dc  size=0x30 */
 // @func 0x060183DC DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_060183dc(void)
+extern s32 FUN_0601948c(s32 *b, s32 *a, s32 *c);
+extern void FUN_06018fc0(void);
 
+s32 FUN_060183dc(void)
 {
-  int iVar1;
-  undefined4 local_10;
-  undefined1 auStack_c [4];
-  undefined1 auStack_8 [8];
-  
-  iVar1 = (*(code *)PTR_FUN_0601849c)(auStack_c,auStack_8,&local_10);
-  if (iVar1 != 0) {
-    return 0xfffffff6;
-  }
-  FUN_06018fc0();
-  return local_10;
+    s32 a;
+    s32 b;
+    s32 c;
+
+    if (FUN_0601948c(&b, &a, &c) != 0) {
+        return -10;
+    }
+    FUN_06018fc0();
+    return c;
 }

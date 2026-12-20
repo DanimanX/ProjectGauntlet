@@ -1,27 +1,20 @@
 /* ROM 0x06017156  FUN_06017156  size=0x2E */
 // @func 0x06017156 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-int FUN_06017156(uint param_1)
-
+s32 FUN_06017156(s32 flags)
 {
-  int iVar1;
-  
-  if ((param_1 & 0x40) == 0) {
-    if ((param_1 & 0x10) == 0) {
-      iVar1 = (int)DAT_06017240;
+    if (flags & 0x40) {
+        return 0x0930;
     }
-    else if ((param_1 & 8) == 0) {
-      iVar1 = (int)DAT_0601723e;
+    if (flags & 0x10) {
+        if (flags & 0x08) {
+            return 0;
+        }
+        return 0x0914;
     }
-    else {
-      iVar1 = 0;
+    if (flags & 0x08) {
+        return 0x0800;
     }
-  }
-  else {
-    iVar1 = (int)DAT_06017162;
-  }
-  return iVar1;
+    return 0x0800;
 }

@@ -14,7 +14,7 @@ int FUN_06013056(int param_1)
   
   piVar4 = (int *)(*DAT_060130ec + (int)DAT_060130ea);
   if ((piVar4[2] == 0) || ((-1 < param_1 && (param_1 < piVar4[3])))) {
-    iVar1 = FUN_06013d98();
+    iVar1 = (int)FUN_06013d98();
     if (iVar1 == 0) {
       FUN_06013e5c(0xffffffed);
       iVar1 = 0;

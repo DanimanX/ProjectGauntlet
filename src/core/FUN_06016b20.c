@@ -1,5 +1,5 @@
 /* ROM 0x06016B20  FUN_06016b20  size=0xC */
-// @func 0x06016B20 DECOMPILED
+// @func 0x06016B20 MATCHING
 #include "ghidra_types.h"
 #include "saturn_hw.h"
 #include "kernel_syms.h"

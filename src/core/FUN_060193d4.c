@@ -1,18 +1,20 @@
 /* ROM 0x060193D4  FUN_060193d4  size=0x34 */
 // @func 0x060193D4 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_060193d4(u32 param_1, u32 param_2, u32 param_3, u32 param_4)
+extern void FUN_060190c0(s32 cmd, void *buf);
 
+void FUN_060193d4(u8 a, u8 b, u8 c, u8 d)
 {
-  undefined3 local_10;
-  undefined1 uStack_d;
-  int iStack_c;
-  
-  local_10 = CONCAT31(CONCAT21(CONCAT11(0x46,param_2),param_3),param_4);
-  iStack_c = (uint)param_1 << 0x18;
-  (*(code *)PTR_FUN_06019480)(0x40,&local_10);
-  return;
+    u32 buf[2];
+    u8 *p = (u8 *)buf;
+
+    buf[0] = 0;
+    buf[1] = 0;
+    p[0] = 0x46;
+    p[1] = b;
+    p[2] = c;
+    p[3] = d;
+    p[4] = a;
+    FUN_060190c0(0x40, p);
 }

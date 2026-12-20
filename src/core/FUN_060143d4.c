@@ -1,17 +1,23 @@
 /* ROM 0x060143D4  FUN_060143d4  size=0x32 */
 // @func 0x060143D4 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_060143d4(int param_1)
+extern void FUN_06013f24(void *p);
+extern void FUN_06013dca(void *p);
+extern void FUN_0601746c(void *sub);
 
+struct obj_143d4 {
+    u8 pad[12];
+    u8 sub[28];
+    u8 data[1];
+};
+
+void FUN_060143d4(struct obj_143d4 *p)
 {
-  if (param_1 != 0) {
-    FUN_06013f24(param_1);
-    FUN_06013dca(param_1);
-    (*(code *)PTR_FUN_060144c8)(param_1 + 0x28);
-    return;
-  }
-  return;
+    if (p != 0) {
+        void *d = p->data;
+        FUN_06013f24(p);
+        FUN_06013dca(p);
+        FUN_0601746c(d);
+    }
 }

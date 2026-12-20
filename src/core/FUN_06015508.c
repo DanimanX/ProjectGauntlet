@@ -1,14 +1,15 @@
 /* ROM 0x06015508  FUN_06015508  size=0x20 */
 // @func 0x06015508 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
+
+#define G_0601E8B0 (*(u32 *)0x0601E8B0UL)
+#define G_0601E8BC (*(u8 *)0x0601E8BCUL)
 
 void FUN_06015508(void)
-
 {
-  if ((DAT_0601554c <= (byte *)*DAT_06015550) && ((*DAT_0601554c & 0x20) == 0x20)) {
-    *DAT_06015548 = 2;
-  }
-  return;
+    if (G_0601E8B0 >= 0x20100061UL) {
+        if ((*(volatile u8 *)0x20100061UL & 0x20) == 0x20) {
+            G_0601E8BC = 2;
+        }
+    }
 }

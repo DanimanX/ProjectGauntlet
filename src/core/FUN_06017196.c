@@ -39,7 +39,7 @@ undefined4 FUN_06017196(int param_1, int param_2, undefined4 *param_3)
   }
   if ((*(int *)(param_1 + 0x4c) != 1) && (*(int *)(param_1 + 0x50) == 0)) {
     (*(code *)PTR_FUN_06017248)(param_1 + 0x1c);
-    piVar1 = DAT_0601724c;
+    piVar1 = (int *)DAT_0601724c;
     *(undefined4 *)(param_1 + 0x58) = 0;
     iVar2 = *piVar1;
     *(undefined4 *)(iVar2 + 0xb0) = 0;

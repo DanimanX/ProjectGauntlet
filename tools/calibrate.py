@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import fingerprint  # noqa: E402
 import verify_func as V  # noqa: E402
 
-BASE = 0x06004000
+BASE = 0x06010000
 
 # A corpus wide enough to show register allocation and scheduling habits:
 # stores, loads, loops, calls and branches.

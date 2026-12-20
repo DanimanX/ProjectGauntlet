@@ -21,9 +21,9 @@ int FUN_06017918(int param_1, undefined4 param_2)
   byte local_30 [4];
   byte local_2c [16];
   
-  piVar4 = DAT_060179ec;
-  puVar3 = DAT_060179e8;
-  piVar2 = DAT_060179e4;
+  piVar4 = (int *)DAT_060179ec;
+  puVar3 = (undefined4 *)DAT_060179e8;
+  piVar2 = (int *)DAT_060179e4;
   *DAT_060179e4 = param_1;
   *puVar3 = 0;
   puVar5 = PTR_FUN_060179f0;

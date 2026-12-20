@@ -1,25 +1,19 @@
 /* ROM 0x0601902C  FUN_0601902c  size=0x2A */
 // @func 0x0601902C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_0601902c(void)
+extern s32 FUN_06019008(void);
+extern void FUN_06019024(void);
 
+s32 FUN_0601902c(void)
 {
-  int iVar1;
-  int iVar2;
-  int iVar3;
-  
-  iVar3 = 0;
-  iVar2 = (int)DAT_060190a4;
-  do {
-    iVar1 = FUN_06019008();
-    if (iVar1 == 1) {
-      FUN_06019024();
-      return 0;
+    s32 i;
+
+    for (i = 0; i < 24372; i++) {
+        if (FUN_06019008() == 1) {
+            FUN_06019024();
+            return 0;
+        }
     }
-    iVar3 = iVar3 + 1;
-  } while (iVar3 < iVar2);
-  return 1;
+    return 1;
 }

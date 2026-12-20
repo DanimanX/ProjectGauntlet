@@ -37,7 +37,7 @@ static uint32_t mread(saturn_t *s, int src, uint8_t inc[4])
     return v;
 }
 
-static void dwrite(saturn_t *s, int d, uint32_t v, uint8_t inc[4])
+static void dwrite(saturn_t *s, int d, uint32_t v, uint8_t inc[4], uint8_t ct_set[4])
 {
     switch (d) {
     case 0: case 1: case 2: case 3: D.data[d][D.ct[d] & 63] = v; inc[d] = 1; break;
@@ -47,7 +47,7 @@ static void dwrite(saturn_t *s, int d, uint32_t v, uint8_t inc[4])
     case 7: D.wa0 = v & 0x01FFFFFF; break;
     case 10: D.lop = (uint16_t)(v & 0xFFF); break;
     case 11: D.top = (uint8_t)v; break;
-    case 12: case 13: case 14: case 15: D.ct[d - 12] = (uint8_t)(v & 63); break;
+    case 12: case 13: case 14: case 15: D.ct[d - 12] = (uint8_t)(v & 63); ct_set[d - 12] = 1; break;
     default: break;
     }
 }
@@ -83,9 +83,11 @@ static void do_dma(saturn_t *s, uint32_t op, uint8_t inc[4])
     }
 }
 
-static void exec_op(saturn_t *s, uint32_t op)
+static int exec_op(saturn_t *s, uint32_t op)
 {
     uint8_t inc[4] = {0, 0, 0, 0};
+    uint8_t ct_set[4] = {0, 0, 0, 0};
+    int jump = -1;
     switch (op >> 30) {
     case 0: {
         /* ALU on the accumulator (values as at the start of the step) */
@@ -128,11 +130,11 @@ static void exec_op(saturn_t *s, uint32_t op)
         }
         /* D1 bus */
         switch ((op >> 12) & 3) {
-        case 1: dwrite(s, (op >> 8) & 0xF, (uint32_t)(int32_t)(int8_t)(op & 0xFF), inc); break;
+        case 1: dwrite(s, (op >> 8) & 0xF, (uint32_t)(int32_t)(int8_t)(op & 0xFF), inc, ct_set); break;
         case 3: {
             int src = op & 0xF;
             uint32_t v = src < 8 ? mread(s, src, inc) : src == 9 ? (uint32_t)alu : src == 10 ? (uint32_t)(alu >> 16) : 0;
-            dwrite(s, (op >> 8) & 0xF, v, inc);
+            dwrite(s, (op >> 8) & 0xF, v, inc, ct_set);
             break;
         }
         default: break;
@@ -144,19 +146,20 @@ static void exec_op(saturn_t *s, uint32_t op)
         uint32_t imm;
         if ((op >> 25) & 1) { if (!cond(s, (op >> 19) & 0x3F)) break; imm = (uint32_t)((int32_t)(op << 13) >> 13); }
         else imm = (uint32_t)((int32_t)(op << 7) >> 7);
-        if (d == 12) { D.top = D.pc; D.pc = (uint8_t)imm; }   /* MVI imm,PC: a call */
-        else dwrite(s, d, imm, inc);
+        if (d == 12) { D.top = (uint8_t)(D.pc + 1); jump = (int)(imm & 0xFF); }   /* MVI imm,PC: a call */
+        else dwrite(s, d, imm, inc, ct_set);
         break;
     }
     default:
         switch ((op >> 28) & 3) {
         case 0: do_dma(s, op, inc); break;
-        case 1: if (((op >> 19) & 0x7F) == 0 || cond(s, (op >> 19) & 0x3F)) D.pc = (uint8_t)op; break;
+        case 1: if (((op >> 19) & 0x7F) == 0 || cond(s, (op >> 19) & 0x3F)) jump = (int)(op & 0xFF); break;
         case 2:
             if ((op >> 27) & 1) {                    /* LPS: repeat the next instruction LOP times */
-                uint32_t next = D.prog[D.pc];
-                while (D.lop) { D.lop--; D.pc++; exec_op(s, next); D.pc--; }
-            } else if (D.lop) { D.lop--; D.pc = D.top; }   /* BTM */
+                uint32_t next = D.prog[(D.pc + 1) & 255];
+                while (D.lop) { D.lop--; exec_op(s, next); }
+                jump = (D.pc + 2) & 255;
+            } else if (D.lop) { D.lop--; jump = D.top; }   /* BTM */
             break;
         default:
             D.ex = 0;
@@ -166,15 +169,30 @@ static void exec_op(saturn_t *s, uint32_t op)
         }
         break;
     }
-    for (int b = 0; b < 4; b++) if (inc[b]) D.ct[b] = (uint8_t)((D.ct[b] + 1) & 63);
+    for (int b = 0; b < 4; b++) if (inc[b] && !ct_set[b]) D.ct[b] = (uint8_t)((D.ct[b] + 1) & 63);
+    return jump;
 }
 
 static void run(saturn_t *s)
 {
+    int delay_target = -1;
     for (int guard = 0; D.ex && guard < 1000000; guard++) {
         uint32_t op = D.prog[D.pc];
-        D.pc++;
-        exec_op(s, op);
+        uint8_t next_pc = (uint8_t)(D.pc + 1);
+        int jump = exec_op(s, op);
+        if (delay_target >= 0) {
+            D.pc = (uint8_t)delay_target;
+            delay_target = -1;
+        } else if ((op >> 28) == 0xD) {
+            /* JMP has a 1-instruction delay slot */
+            D.pc = next_pc;
+            delay_target = jump;
+        } else if (jump >= 0) {
+            /* BTM / LPS / MVI imm,PC */
+            D.pc = (uint8_t)jump;
+        } else {
+            D.pc = next_pc;
+        }
     }
     D.ex = 0;
 }

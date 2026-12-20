@@ -1,17 +1,31 @@
 /* ROM 0x0601916C  FUN_0601916c  size=0x1E */
 // @func 0x0601916C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_0601916c(undefined1 *param_1, undefined1 *param_2)
+struct Src_0601916c {
+    u8 a;
+    u8 b;
+    u8 c;
+    u8 d;
+    u32 e;
+};
 
+struct Dst_0601916c {
+    u8 a;
+    u8 pad[3];
+    u8 b;
+    u8 c;
+    u8 d;
+    u8 e;
+    u32 f;
+};
+
+void FUN_0601916c(struct Src_0601916c *src, struct Dst_0601916c *dst)
 {
-  *param_2 = *param_1;
-  param_2[4] = param_1[1];
-  param_2[5] = param_1[2];
-  param_2[6] = param_1[3];
-  param_2[7] = param_1[4];
-  *(uint *)(param_2 + 8) = *(uint *)(param_1 + 4) & DAT_060191b0;
-  return;
+    dst->a = src->a;
+    dst->b = src->b;
+    dst->c = src->c;
+    dst->d = src->d;
+    dst->e = *(u8 *)&src->e;
+    dst->f = src->e & 0x00FFFFFFUL;
 }

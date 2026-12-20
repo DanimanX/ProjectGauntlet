@@ -346,52 +346,42 @@ longlong FUN_06011b30(void)
       bVar5 = (int)uVar15 < 0 == in_r0 < 0;
       uVar15 = (uint)bVar5 * (uVar11 - in_r0) + (uint)!bVar5 * (uVar11 + in_r0);
     }
-    return CONCAT44((((((((((((((((((((((((((((((((uint)(bVar2 != (int)uVar8 < 0) << 1 |
-                                                 (uint)(((byte)((uVar3 | uVar10) >> 8) & 1) ==
-                                                       ((byte)((uVar3 | uVar10) >> 9) & 1))) << 1 |
-                                                (uint)(((byte)(uVar16 >> 8) & 1) ==
-                                                      ((byte)(uVar16 >> 9) & 1))) << 1 |
-                                               (uint)(((byte)(uVar17 >> 8) & 1) ==
-                                                     ((byte)(uVar17 >> 9) & 1))) << 1 |
-                                              (uint)(((byte)(uVar18 >> 8) & 1) ==
-                                                    ((byte)(uVar18 >> 9) & 1))) << 1 |
-                                             (uint)(((byte)(uVar19 >> 8) & 1) ==
-                                                   ((byte)(uVar19 >> 9) & 1))) << 1 |
-                                            (uint)(((byte)(uVar20 >> 8) & 1) ==
-                                                  ((byte)(uVar20 >> 9) & 1))) << 1 |
-                                           (uint)(((byte)(uVar21 >> 8) & 1) ==
-                                                 ((byte)(uVar21 >> 9) & 1))) << 1 |
-                                          (uint)(((byte)(uVar22 >> 8) & 1) ==
-                                                ((byte)(uVar22 >> 9) & 1))) << 1 |
-                                         (uint)(((byte)(uVar23 >> 8) & 1) ==
-                                               ((byte)(uVar23 >> 9) & 1))) << 1 |
-                                        (uint)(((byte)(uVar24 >> 8) & 1) ==
-                                              ((byte)(uVar24 >> 9) & 1))) << 1 |
-                                       (uint)(((byte)(uVar25 >> 8) & 1) == ((byte)(uVar25 >> 9) & 1)
-                                             )) << 1 |
-                                      (uint)(((byte)(uVar26 >> 8) & 1) == ((byte)(uVar26 >> 9) & 1))
-                                      ) << 1 | (uint)(((byte)(uVar27 >> 8) & 1) ==
-                                                     ((byte)(uVar27 >> 9) & 1))) << 1 |
-                                    (uint)(((byte)(uVar28 >> 8) & 1) == ((byte)(uVar28 >> 9) & 1)))
-                                    << 1 | (uint)(((byte)(uVar29 >> 8) & 1) ==
-                                                 ((byte)(uVar29 >> 9) & 1))) << 1 |
-                                  (uint)(((byte)(uVar30 >> 8) & 1) == ((byte)(uVar30 >> 9) & 1))) <<
-                                  1 | (uint)(((byte)(uVar31 >> 8) & 1) == ((byte)(uVar31 >> 9) & 1))
-                                 ) << 1 | (uint)(((byte)(uVar32 >> 8) & 1) ==
-                                                ((byte)(uVar32 >> 9) & 1))) << 1 |
-                               (uint)(((byte)(uVar33 >> 8) & 1) == ((byte)(uVar33 >> 9) & 1))) << 1
-                              | (uint)(((byte)(uVar34 >> 8) & 1) == ((byte)(uVar34 >> 9) & 1))) << 1
-                             | (uint)(((byte)(uVar35 >> 8) & 1) == ((byte)(uVar35 >> 9) & 1))) << 1
-                            | (uint)(((byte)(uVar36 >> 8) & 1) == ((byte)(uVar36 >> 9) & 1))) << 1 |
-                           (uint)(((byte)(uVar37 >> 8) & 1) == ((byte)(uVar37 >> 9) & 1))) << 1 |
-                          (uint)(((byte)(uVar38 >> 8) & 1) == ((byte)(uVar38 >> 9) & 1))) << 1 |
-                         (uint)(((byte)(uVar39 >> 8) & 1) == ((byte)(uVar39 >> 9) & 1))) << 1 |
-                        (uint)(((byte)(uVar40 >> 8) & 1) == ((byte)(uVar40 >> 9) & 1))) << 1 |
-                       (uint)(((byte)(uVar41 >> 8) & 1) == ((byte)(uVar41 >> 9) & 1))) << 1 |
-                      (uint)(((byte)(uVar42 >> 8) & 1) == ((byte)(uVar42 >> 9) & 1))) << 1 |
-                     (uint)(((byte)(uVar43 >> 8) & 1) == ((byte)(uVar43 >> 9) & 1))) << 1 |
-                    (uint)(((byte)(uVar44 >> 8) & 1) == ((byte)(uVar44 >> 9) & 1))) << 1 |
-                    (uint)(((byte)(uVar14 >> 8) & 1) == ((byte)(uVar14 >> 9) & 1)),uVar15 + bVar1);
+    {
+      uint q;
+      q = (uint)(bVar2 != (int)uVar8 < 0);
+      q = q << 1 | (uint)(((byte)((uVar3 | uVar10) >> 8) & 1) == ((byte)((uVar3 | uVar10) >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar16 >> 8) & 1) == ((byte)(uVar16 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar17 >> 8) & 1) == ((byte)(uVar17 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar18 >> 8) & 1) == ((byte)(uVar18 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar19 >> 8) & 1) == ((byte)(uVar19 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar20 >> 8) & 1) == ((byte)(uVar20 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar21 >> 8) & 1) == ((byte)(uVar21 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar22 >> 8) & 1) == ((byte)(uVar22 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar23 >> 8) & 1) == ((byte)(uVar23 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar24 >> 8) & 1) == ((byte)(uVar24 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar25 >> 8) & 1) == ((byte)(uVar25 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar26 >> 8) & 1) == ((byte)(uVar26 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar27 >> 8) & 1) == ((byte)(uVar27 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar28 >> 8) & 1) == ((byte)(uVar28 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar29 >> 8) & 1) == ((byte)(uVar29 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar30 >> 8) & 1) == ((byte)(uVar30 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar31 >> 8) & 1) == ((byte)(uVar31 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar32 >> 8) & 1) == ((byte)(uVar32 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar33 >> 8) & 1) == ((byte)(uVar33 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar34 >> 8) & 1) == ((byte)(uVar34 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar35 >> 8) & 1) == ((byte)(uVar35 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar36 >> 8) & 1) == ((byte)(uVar36 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar37 >> 8) & 1) == ((byte)(uVar37 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar38 >> 8) & 1) == ((byte)(uVar38 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar39 >> 8) & 1) == ((byte)(uVar39 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar40 >> 8) & 1) == ((byte)(uVar40 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar41 >> 8) & 1) == ((byte)(uVar41 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar42 >> 8) & 1) == ((byte)(uVar42 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar43 >> 8) & 1) == ((byte)(uVar43 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar44 >> 8) & 1) == ((byte)(uVar44 >> 9) & 1));
+      q = q << 1 | (uint)(((byte)(uVar14 >> 8) & 1) == ((byte)(uVar14 >> 9) & 1));
+      return CONCAT44(q, uVar15 + bVar1);
+    }
   }
   *DAT_06011bf0 = DAT_06011bf4;
   return ZEXT48(puVar9) << 0x20;

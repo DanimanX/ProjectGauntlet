@@ -1,11 +1,8 @@
 /* ROM 0x06015A98  FUN_06015a98  size=0x12 */
-// @func 0x06015A98 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+// @func 0x06015A98 MATCHING
+#include "sh2.h"
 
-undefined1 FUN_06015a98(int param_1, int param_2)
-
+u32 FUN_06015a98(u32 idx, u8 *base)
 {
-  return *(undefined1 *)(param_1 * 0xc + param_2 + 0xb);
+    return (u32)base[idx * 12 + 11];
 }

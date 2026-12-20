@@ -28,7 +28,7 @@ int FUN_06013fbe(undefined4 param_1)
   uStack_14 = 0;
   uStack_13 = 0;
   iStack_18 = iVar4;
-  uVar1 = FUN_06013d98();
+  uVar1 = (undefined4)FUN_06013d98();
   iVar2 = FUN_06013f70(uVar1,&local_1c,0);
   if (iVar2 == 0) {
     iVar4 = -1;

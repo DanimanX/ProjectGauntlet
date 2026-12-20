@@ -41,7 +41,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DEFAULT_BIN = os.path.join(ROOT, "baserom", "usa", "1ST_READ.BIN")
-BASE = 0x06004000
+BASE = 0x06010000
 
 SCRATCH = {"r0", "r1", "r2", "r3"}
 

@@ -1,25 +1,19 @@
 /* ROM 0x06012404  FUN_06012404  size=0x32 */
 // @func 0x06012404 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-char * FUN_06012404(char *param_1, char *param_2, uint param_3)
-
+char *FUN_06012404(char *dst, const char *src, u32 n)
 {
-  uint uVar1;
-  char *pcVar2;
-  
-  uVar1 = 0;
-  pcVar2 = param_1;
-  for (; (uVar1 < param_3 && (*param_2 != '\0')); param_2 = param_2 + 1) {
-    uVar1 = uVar1 + 1;
-    *pcVar2 = *param_2;
-    pcVar2 = pcVar2 + 1;
-  }
-  for (; uVar1 < param_3; uVar1 = uVar1 + 1) {
-    *pcVar2 = '\0';
-    pcVar2 = pcVar2 + 1;
-  }
-  return param_1;
+    char *p = dst;
+    u32 i = 0;
+
+    while (i < n && *src != '\0') {
+        *p++ = *src++;
+        i++;
+    }
+    while (i < n) {
+        *p++ = '\0';
+        i++;
+    }
+    return dst;
 }

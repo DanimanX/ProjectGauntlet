@@ -1,25 +1,16 @@
 /* ROM 0x06016A78  FUN_06016a78  size=0x26 */
 // @func 0x06016A78 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06016a78(int param_1, undefined1 *param_2, undefined4 *param_3)
-
+void FUN_06016a78(s32 count, u8 *dst, u32 *val)
 {
-  int iVar1;
-  undefined4 local_4;
-  
-  if (0 < param_1) {
-    local_4 = *param_3;
-    iVar1 = 0;
-    if (0 < param_1) {
-      do {
-        *param_2 = *(undefined1 *)((int)&local_4 + iVar1);
-        iVar1 = iVar1 + 1;
-        param_2 = param_2 + 1;
-      } while (iVar1 < param_1);
+    u8 buf[4];
+    s32 i;
+
+    if (count > 0) {
+        *(u32 *)buf = *val;
+        for (i = 0; i < count; i++) {
+            dst[i] = buf[i];
+        }
     }
-  }
-  return;
 }

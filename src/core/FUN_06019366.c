@@ -1,18 +1,25 @@
 /* ROM 0x06019366  FUN_06019366  size=0x2A */
 // @func 0x06019366 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06019366(u32 param_1, u32 param_2)
+struct Pkt_06019366 {
+    u8 cmd;
+    u8 sub;
+    u8 pad[2];
+    u8 val;
+    u8 pad2[3];
+};
 
+extern void FUN_060190c0(s32 cmd, void *pkt);
+
+void FUN_06019366(u8 a, u8 b)
 {
-  undefined1 local_10;
-  int3 iStack_f;
-  int iStack_c;
-  
-  local_10 = CONCAT13(0x44,(uint3)param_2 << 0x10);
-  iStack_c = (uint)param_1 << 0x18;
-  (*(code *)PTR_FUN_06019480)(0x40,&local_10);
-  return;
+    struct Pkt_06019366 pkt;
+
+    *(u32 *)&pkt.cmd = 0;
+    *(u32 *)&pkt.val = 0;
+    pkt.cmd = 0x44;
+    pkt.sub = b;
+    pkt.val = a;
+    FUN_060190c0(0x40, &pkt);
 }

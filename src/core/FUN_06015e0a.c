@@ -1,18 +1,13 @@
 /* ROM 0x06015E0A  FUN_06015e0a  size=0x1C */
 // @func 0x06015E0A DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06015e0a(undefined4 param_1, undefined4 *param_2)
+extern u32 FUN_06015c6a(u32 a, void *dst, u32 n);
 
+s32 FUN_06015e0a(u32 a, u32 *out_pos)
 {
-  undefined4 uVar1;
-  undefined4 local_10;
-  undefined4 *puStack_c;
-  
-  puStack_c = param_2;
-  uVar1 = FUN_06015c6a(param_1,&local_10,4);
-  *param_2 = uVar1;
-  return local_10;
+    s32 val;
+
+    *out_pos = FUN_06015c6a(a, &val, 4);
+    return val;
 }

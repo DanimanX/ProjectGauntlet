@@ -1,16 +1,16 @@
 /* ROM 0x06015C4C  FUN_06015c4c  size=0x1E */
 // @func 0x06015C4C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06015c4c(int *param_1, int param_2)
+#define G_0601E428 (*(u32 *)0x0601E428)
 
+void FUN_06015c4c(u32 *out, u8 *src)
 {
-  *param_1 = param_2;
-  param_1[1] = (int)DAT_06015cd4 + *DAT_06015cdc;
-  param_1[2] = -1;
-  param_1[4] = *(int *)(param_2 + 0x20);
-  param_1[3] = 0;
-  return;
+    u8 *sub = src + 12;
+
+    out[0] = (u32)src;
+    out[1] = G_0601E428 + 0x0460;
+    out[2] = (u32)-1;
+    out[4] = *(u32 *)(sub + 20);
+    out[3] = 0;
 }

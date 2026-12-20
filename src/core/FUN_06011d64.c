@@ -1,21 +1,16 @@
 /* ROM 0x06011D64  FUN_06011d64  size=0x22 */
 // @func 0x06011D64 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-/* WARNING: Globals starting with '_' overlap smaller symbols at the same address */
+#define SH2_DMAOR (*(volatile u32 *)0xFFFFFFB0UL)
+#define SH2_CHCR1 (*(volatile u32 *)0xFFFFFF9CUL)
 
 void FUN_06011d64(void)
-
 {
-  int iVar1;
-  
-  while (((_DAT_ffffffb0 & 1) != 0 && ((_DAT_ffffff9c & 3) == 1))) {
-    iVar1 = 0x10;
-    do {
-      iVar1 = iVar1 + -1;
-    } while (iVar1 != 0);
-  }
-  return;
+    s32 i;
+
+    while ((SH2_DMAOR & 1) != 0 && (SH2_CHCR1 & 3) == 1) {
+        for (i = 0; i < 16; i++) {
+        }
+    }
 }

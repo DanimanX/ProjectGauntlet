@@ -1,19 +1,25 @@
 /* ROM 0x06014338  FUN_06014338  size=0x2E */
 // @func 0x06014338 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06014338(int param_1, undefined4 param_2)
+extern void FUN_06016cb2(void *p, s32 val);
 
+struct obj_14338 {
+    u32 f00[7];
+    s32 f1c;
+    u32 f20[12];
+    s32 f50;
+    s32 f54;
+    s32 f58;
+};
+
+void FUN_06014338(struct obj_14338 *p, s32 val)
 {
-  if (*(int *)(param_1 + 0x1c) == 0) {
-    (*(code *)PTR_FUN_0601437c)(param_1);
-  }
-  else {
-    *(undefined4 *)(param_1 + 0x54) = param_2;
-    *(undefined4 *)(param_1 + 0x58) = 0;
-  }
-  *(undefined4 *)(param_1 + 0x50) = 0;
-  return;
+    if (p->f1c == 0) {
+        FUN_06016cb2(p, val);
+    } else {
+        p->f54 = val;
+        p->f58 = 0;
+    }
+    p->f50 = 0;
 }

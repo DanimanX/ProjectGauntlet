@@ -1,21 +1,20 @@
 /* ROM 0x06014AA8  FUN_06014aa8  size=0x30 */
 // @func 0x06014AA8 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06014aa8(uint param_1, uint *param_2)
+#define CDC_HIRQ (*(volatile u16 *)0x25890008)
 
+s32 FUN_06014aa8(u32 mask, u32 *out)
 {
-  int iVar1;
-  
-  iVar1 = 0;
-  do {
-    if ((*DAT_06014b14 & param_1) != 0) {
-      *param_2 = (uint)*DAT_06014b14;
-      return 0;
+    s32 i;
+    u32 val;
+
+    for (i = 0; i < 0x00240000; i++) {
+        val = CDC_HIRQ;
+        if (val & mask) {
+            *out = val;
+            return 0;
+        }
     }
-    iVar1 = iVar1 + 1;
-  } while (iVar1 < (int)PTR_DAT_06014b18);
-  return 0xfffffffd;
+    return -3;
 }

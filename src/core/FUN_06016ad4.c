@@ -1,21 +1,27 @@
 /* ROM 0x06016AD4  FUN_06016ad4  size=0x28 */
 // @func 0x06016AD4 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-int * FUN_06016ad4(int *param_1, int param_2)
+struct Slot_06016ad4 {
+    s32 f0;
+    s32 f4;
+    s32 f8;
+    s32 fC;
+    s32 active;
+};
 
+#define G_0601E428 (*(u8 **)0x0601E428UL)
+
+void *FUN_06016ad4(s32 *src, s32 val)
 {
-  int *piVar1;
-  
-  piVar1 = (int *)(*DAT_06016b3c + (int)DAT_06016b38);
-  if (piVar1[4] != 0) {
-    return (int *)0x0;
-  }
-  *piVar1 = *param_1 + param_1[2];
-  piVar1[1] = 1;
-  piVar1[2] = param_2;
-  piVar1[4] = 1;
-  return piVar1;
+    struct Slot_06016ad4 *slot = (struct Slot_06016ad4 *)(G_0601E428 + 0x44C);
+
+    if (slot->active != 0) {
+        return 0;
+    }
+    slot->f0 = src[0] + src[2];
+    slot->f4 = 1;
+    slot->f8 = val;
+    slot->active = 1;
+    return slot;
 }

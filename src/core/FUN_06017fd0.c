@@ -1,15 +1,15 @@
 /* ROM 0x06017FD0  FUN_06017fd0  size=0x1E */
 // @func 0x06017FD0 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06017fd0(int param_1)
+#define G_0601E8EC (*(u8 **)0x0601E8ECUL)
 
+s32 FUN_06017fd0(s32 arg)
 {
-  if ((*(int *)(*DAT_060180ac + (int)DAT_060180a6) != 0) &&
-     (*(int *)(*DAT_060180ac + (int)DAT_060180a8) == param_1)) {
-    return 0;
-  }
-  return 1;
+    u8 *p = G_0601E8EC;
+
+    if (*(s32 *)(p + 0x338) != 0 && *(s32 *)(p + 0x33C) == arg) {
+        return 0;
+    }
+    return 1;
 }

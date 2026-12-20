@@ -1,12 +1,12 @@
 /* ROM 0x0601572C  FUN_0601572c  size=0x1C */
 // @func 0x0601572C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_0601572c(u32 param_1)
+#define G_0601E858 (*(u8  *)0x0601E858)
+#define G_0601E860 (*(u32 *)0x0601E860)
+#define G_0601E86C (*(u32 *)0x0601E86C)
 
+void FUN_0601572c(u8 val)
 {
-  *(undefined1 *)((*DAT_060157dc + 2) * *DAT_060157d0 + *DAT_060157e0 + 1) = param_1;
-  return;
+    *(u8 *)(G_0601E86C + G_0601E860 * ((u32)G_0601E858 + 2) + 1) = val;
 }

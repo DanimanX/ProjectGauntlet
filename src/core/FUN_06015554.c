@@ -1,28 +1,21 @@
 /* ROM 0x06015554  FUN_06015554  size=0x36 */
 // @func 0x06015554 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined1 * FUN_06015554(uint param_1)
+#define G_0601E874 (*(volatile u32 *)0x0601E874)
+#define G_0601E878 (*(volatile u8  *)0x0601E878)
+#define G_0601E87C (*(volatile u32 *)0x0601E87C)
+#define G_0601E880 (*(volatile u8 **)0x0601E880)
+#define G_0601E8B0 (*(volatile u8 **)0x0601E8B0)
 
+void FUN_06015554(u8 *end)
 {
-  int *piVar1;
-  int *piVar2;
-  undefined1 *puVar3;
-  uint *puVar4;
-  
-  puVar3 = DAT_06015658;
-  piVar1 = DAT_0601564c;
-  *DAT_06015650 = *DAT_0601564c;
-  puVar4 = DAT_0601565c;
-  piVar2 = DAT_06015654;
-  *DAT_06015654 = *piVar1;
-  *puVar3 = 1;
-  while (*puVar4 < param_1) {
-    *(undefined1 *)*piVar2 = *(undefined1 *)*puVar4;
-    *piVar2 = *piVar2 + 1;
-    *puVar4 = *puVar4 + 2;
-  }
-  return puVar3;
+    G_0601E87C = G_0601E874;
+    G_0601E880 = (u8 *)G_0601E874;
+    G_0601E878 = 1;
+    while (G_0601E8B0 < end) {
+        *G_0601E880 = *G_0601E8B0;
+        G_0601E880++;
+        G_0601E8B0 += 2;
+    }
 }

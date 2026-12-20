@@ -1,19 +1,18 @@
 /* ROM 0x06012A58  FUN_06012a58  size=0x1A */
 // @func 0x06012A58 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06012a58(void)
+#define SH2_DVSR   (*(volatile s32 *)0xFFFFFF00)
+#define SH2_DVDNT  (*(volatile s32 *)0xFFFFFF04)
+#define SH2_DVCR   (*(volatile s32 *)0xFFFFFF08)
+#define SH2_DVDNTL (*(volatile s32 *)0xFFFFFF14)
 
+/* SH-2 runtime helper: signed 32-bit divide via hardware divider.
+ * Original ABI: r0 = divisor, r1 = dividend -> r0 = quotient. */
+s32 FUN_06012a58(s32 divisor, s32 dividend)
 {
-  undefined4 in_r0;
-  undefined4 in_r1;
-  undefined4 *puVar1;
-  
-  puVar1 = (undefined4 *)(int)DAT_06012a72;
-  *puVar1 = in_r0;
-  puVar1[2] = 0;
-  puVar1[1] = in_r1;
-  return puVar1[5];
+    SH2_DVSR = divisor;
+    SH2_DVCR = 0;
+    SH2_DVDNT = dividend;
+    return SH2_DVDNTL;
 }

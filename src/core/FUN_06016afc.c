@@ -1,15 +1,12 @@
 /* ROM 0x06016AFC  FUN_06016afc  size=0x16 */
-// @func 0x06016AFC DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+// @func 0x06016AFC MATCHING
+#include "sh2.h"
 
-void FUN_06016afc(int param_1, int param_2)
-
+void FUN_06016afc(u32 *a, u32 *b)
 {
-  if (*(int *)(param_1 + 0x38) != 4) {
-    *(int *)(param_1 + 8) = *(int *)(param_1 + 8) + *(int *)(param_2 + 8);
-  }
-  *(undefined4 *)(param_2 + 0x10) = 0;
-  return;
+    u32 k = a[14];
+    if (k != 4) {
+        a[2] += b[2];
+    }
+    b[4] = 0;
 }

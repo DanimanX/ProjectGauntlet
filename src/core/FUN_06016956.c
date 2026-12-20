@@ -36,8 +36,8 @@ undefined4 FUN_06016956(int param_1)
     iVar2 = *(int *)(param_1 + 0xa4);
     uVar1 = puVar3[2];
     if ((iVar2 == 0) &&
-       (((puVar4 = (undefined *)(DAT_06016ab0 & *puVar3), PTR_DAT_06016ab4 <= puVar4 &&
-         (puVar4 < DAT_06016ab8)) || ((DAT_06016abc <= puVar4 && (puVar4 < DAT_06016ac0)))))) {
+       (((puVar4 = (undefined *)(DAT_06016ab0 & *puVar3), (uint)PTR_DAT_06016ab4 <= (uint)puVar4 &&
+         ((uint)puVar4 < (uint)DAT_06016ab8)) || (((uint)DAT_06016abc <= (uint)puVar4 && ((uint)puVar4 < (uint)DAT_06016ac0)))))) {
       iVar2 = 3;
     }
     (**(code **)(PTR_PTR_06016acc + (char)((char)iVar2 * '\f')))

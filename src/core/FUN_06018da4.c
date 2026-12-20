@@ -17,7 +17,7 @@ undefined4 FUN_06018da4(int *param_1)
   int iVar8;
   int iVar9;
   
-  piVar3 = DAT_06018e90;
+  piVar3 = (int *)DAT_06018e90;
   puVar2 = PTR_FUN_06018e8c;
   iVar8 = (int)DAT_06018e86;
   for (iVar9 = 0; iVar9 < *(int *)(*piVar3 + (int)DAT_06018e8a); iVar9 = iVar9 + 1) {

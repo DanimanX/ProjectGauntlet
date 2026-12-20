@@ -1,11 +1,8 @@
 /* ROM 0x06014B48  FUN_06014b48  size=0xA */
-// @func 0x06014B48 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+// @func 0x06014B48 MATCHING
+#include "sh2.h"
 
-undefined4 FUN_06014b48(int param_1)
-
+u32 FUN_06014b48(u32 idx)
 {
-  return *(undefined4 *)(DAT_06014b54 + param_1 * 4);
+    return ((u32 *)0x0601E438UL)[idx];
 }

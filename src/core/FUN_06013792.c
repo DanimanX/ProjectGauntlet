@@ -1,16 +1,17 @@
 /* ROM 0x06013792  FUN_06013792  size=0x2A */
 // @func 0x06013792 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06013792(int param_1)
+extern s32 FUN_06016f50(void *sub);
 
+s32 FUN_06013792(u8 *obj)
 {
-  int iVar1;
-  
-  if ((*(int *)(param_1 + 0x28) == 0) && (iVar1 = (*(code *)PTR_FUN_0601384c)(), iVar1 == 2)) {
-    *(undefined4 *)(param_1 + 8) = 1;
-  }
-  return *(undefined4 *)(param_1 + 8);
+    u8 *sub = obj + 12;
+
+    if (*(s32 *)(sub + 28) == 0) {
+        if (FUN_06016f50(sub) == 2) {
+            *(s32 *)(obj + 8) = 1;
+        }
+    }
+    return *(s32 *)(obj + 8);
 }

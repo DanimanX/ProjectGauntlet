@@ -43,7 +43,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DEFAULT_BIN = os.path.join(ROOT, "baserom", "usa", "1ST_READ.BIN")
-DEFAULT_BASE = 0x06004000
+DEFAULT_BASE = 0x06010000
 TOOLCHAIN = os.path.join(ROOT, "tools", "sh-elf", "bin")
 CFLAGS = ["-m2", "-mb", "-O2", "-fomit-frame-pointer", "-fno-builtin",
           "-nostdlib", "-ffreestanding", "-I", os.path.join(ROOT, "include")]

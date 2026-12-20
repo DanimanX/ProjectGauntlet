@@ -1,21 +1,26 @@
 /* ROM 0x06013EF0  FUN_06013ef0  size=0x34 */
 // @func 0x06013EF0 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-int FUN_06013ef0(undefined4 param_1)
+extern s32 FUN_06013eac(s32 target);
 
+struct sub_13ef0 {
+    s32 arr[24];
+    s32 count;
+};
+
+struct st_13ef0 {
+    s32 pad[13];
+    struct sub_13ef0 sub;
+};
+
+#define G_0601E428 (*(struct st_13ef0 **)0x0601E428)
+
+void FUN_06013ef0(s32 val)
 {
-  int iVar1;
-  int iVar2;
-  
-  iVar1 = FUN_06013eac();
-  if (iVar1 == -1) {
-    iVar2 = *DAT_0601401c;
-    iVar1 = 0x60;
-    *(undefined4 *)(*(int *)(iVar2 + 0x94) * 4 + iVar2 + 0x34) = param_1;
-    *(int *)(iVar2 + 0x94) = *(int *)(iVar2 + 0x94) + 1;
-  }
-  return iVar1;
+    if (FUN_06013eac(val) == -1) {
+        struct sub_13ef0 *sub = &G_0601E428->sub;
+        sub->arr[sub->count] = val;
+        sub->count++;
+    }
 }

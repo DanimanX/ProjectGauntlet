@@ -1,18 +1,22 @@
 /* ROM 0x06017B60  FUN_06017b60  size=0x30 */
 // @func 0x06017B60 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06017b60(int param_1)
+struct st_17b60 {
+    u8 pad[24];
+    u8 flags[24];
+};
 
+#define G_0601E8EC (*(struct st_17b60 **)0x0601E8EC)
+
+s32 FUN_06017b60(s32 idx)
 {
-  if ((-1 < param_1) && (param_1 < 0x18)) {
-    if (*(char *)(param_1 + *DAT_06017d00 + 0x18) != '\x01') {
-      return 0xfffffff9;
+    if (idx < 0 || idx >= 24) {
+        return -6;
     }
-    *(undefined1 *)(param_1 + *DAT_06017d00 + 0x18) = 0;
+    if (G_0601E8EC->flags[idx] != 1) {
+        return -7;
+    }
+    G_0601E8EC->flags[idx] = 0;
     return 0;
-  }
-  return 0xfffffffa;
 }

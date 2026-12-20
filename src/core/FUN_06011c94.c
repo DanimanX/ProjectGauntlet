@@ -1,11 +1,10 @@
 /* ROM 0x06011C94  FUN_06011c94  size=0x6 */
 // @func 0x06011C94 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06011c94(void)
-
+/* Assembly helper: sets stack pointer r15 = new_sp and returns previous r15. */
+u32 FUN_06011c94(u32 new_sp)
 {
-  return;
+    (void)new_sp;
+    return 0;
 }

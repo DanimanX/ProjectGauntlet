@@ -1,14 +1,20 @@
 /* ROM 0x06016266  FUN_06016266  size=0x1E */
 // @func 0x06016266 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_06016266(int param_1)
+struct vtable_16266 {
+    void (*fn0)(void *sub, u32 a, u32 b);
+    void (*fn1)(void *sub);
+    void (*fn2)(void *a, void *sub);
+    void (*fn3)(void *sub);
+};
 
+#define VTABLE_0601A374 ((const struct vtable_16266 *)0x0601A374)
+
+void FUN_06016266(u8 *obj)
 {
-                    /* WARNING: Could not recover jumptable at 0x06016280. Too many branches */
-                    /* WARNING: Treating indirect jump as call */
-  (**(code **)(PTR_PTR_06016298 + *(int *)(param_1 + 0x28) * 0x10))(param_1 + 0xc);
-  return;
+    u8 *sub = obj + 12;
+    u32 idx = *(u32 *)(sub + 28);
+
+    VTABLE_0601A374[idx].fn3(sub);
 }

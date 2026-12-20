@@ -1,17 +1,13 @@
 /* ROM 0x060161D6  FUN_060161d6  size=0x1C */
 // @func 0x060161D6 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-void FUN_060161d6(undefined4 *param_1, undefined4 *param_2)
-
+void FUN_060161d6(u8 *dst, const u8 *src)
 {
-  *param_1 = *param_2;
-  param_1[1] = param_2[1];
-  *(undefined1 *)((int)param_1 + 10) = *(undefined1 *)((int)param_2 + 0x19);
-  *(undefined1 *)((int)param_1 + 0xb) = *(undefined1 *)((int)param_2 + 9);
-  *(undefined1 *)(param_1 + 2) = *(undefined1 *)((int)param_2 + 10);
-  *(undefined1 *)((int)param_1 + 9) = *(undefined1 *)((int)param_2 + 0xb);
-  return;
+    *(u32 *)dst = *(const u32 *)src;
+    *(u32 *)(dst + 4) = *(const u32 *)(src + 4);
+    dst[10] = src[25];
+    dst[11] = src[9];
+    dst[8] = src[10];
+    dst[9] = src[11];
 }

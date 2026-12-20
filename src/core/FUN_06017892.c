@@ -1,18 +1,17 @@
 /* ROM 0x06017892  FUN_06017892  size=0x28 */
 // @func 0x06017892 DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+#include "sh2.h"
 
-undefined4 FUN_06017892(int param_1)
+extern s32 FUN_06017c60(void);
 
+s32 FUN_06017892(s32 *obj)
 {
-  int iVar1;
-  
-  iVar1 = (*(code *)PTR_FUN_060178e4)();
-  if (iVar1 < 0) {
-    return 0;
-  }
-  *(int *)(param_1 + 0x1c) = iVar1;
-  return 1;
+    s32 res;
+
+    res = FUN_06017c60();
+    if (res < 0) {
+        return 0;
+    }
+    obj[7] = res;
+    return 1;
 }

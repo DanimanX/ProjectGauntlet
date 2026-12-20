@@ -1,23 +1,14 @@
 /* ROM 0x06011C3C  FUN_06011c3c  size=0x18 */
-// @func 0x06011C3C DECOMPILED
-#include "ghidra_types.h"
-#include "saturn_hw.h"
-#include "kernel_syms.h"
+// @func 0x06011C3C MATCHING
+#include "sh2.h"
 
-undefined1 * FUN_06011c3c(undefined1 *param_1, u32 param_2, uint param_3)
-
+u8 *FUN_06011c3c(u8 *dst, u32 val, u32 count)
 {
-  undefined1 *puVar1;
-  uint uVar2;
-  
-  uVar2 = 0;
-  puVar1 = param_1;
-  if (param_3 != 0) {
-    do {
-      uVar2 = uVar2 + 1;
-      *puVar1 = param_2;
-      puVar1 = puVar1 + 1;
-    } while (uVar2 < param_3);
-  }
-  return param_1;
+    u8 *p = dst;
+    u32 i;
+
+    for (i = 0; i < count; i++) {
+        *p++ = (u8)val;
+    }
+    return dst;
 }
