@@ -1,0 +1,47 @@
+/* ROM 0x0601349E  FUN_0601349e  size=0x88 */
+// @func 0x0601349E DECOMPILED
+#include "ghidra_types.h"
+#include "saturn_hw.h"
+#include "kernel_syms.h"
+
+int FUN_0601349e(int param_1)
+
+{
+  undefined *puVar1;
+  int iVar2;
+  int iVar3;
+  uint local_1c [2];
+  
+  FUN_060132fa(param_1,0,0,0,local_1c);
+  puVar1 = PTR_DAT_06013620;
+  if ((local_1c[0] & 0x40) == 0) {
+    iVar3 = 0;
+  }
+  else {
+    iVar3 = -1;
+  }
+  do {
+    iVar2 = FUN_060137bc(param_1);
+    if (iVar2 == 0) {
+      return 0;
+    }
+    if (iVar2 < 0) {
+      return iVar2;
+    }
+    if (*(int *)(param_1 + 0xa0) == 6) {
+      if (*(int *)(param_1 + 0x28) != 0) {
+        return iVar2;
+      }
+      if (*DAT_06013624 < *(int *)(param_1 + 0x54)) {
+        return iVar2;
+      }
+      if (*DAT_06013628 != 2) {
+        return iVar2;
+      }
+    }
+    if (((*(int *)(param_1 + 0x74) == 0) && (-1 < iVar3)) &&
+       (iVar3 = iVar3 + 1, (int)puVar1 < iVar3)) {
+      return -0x16;
+    }
+  } while( true );
+}

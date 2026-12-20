@@ -1,0 +1,133 @@
+{
+  "base": "0x06010000",
+  "gateway": "0x20000000",
+  "note": "Addresses are physical. The 0x20000000 cache-through mirror is documented, not mapped as a Ghidra block to avoid duplicating code. Sizes for register windows are the documented windows; exact extents should be confirmed against the Sega Saturn hardware manual before trusting aliases.",
+  "blocks": [
+    {
+      "name": "BIOS_ROM",
+      "start": "0x00000000",
+      "size": "0x00080000",
+      "read": true,
+      "write": false,
+      "volatile": false,
+      "comment": "Boot ROM / BIOS (512 KB)"
+    },
+    {
+      "name": "SMPC",
+      "start": "0x00100000",
+      "size": "0x00000080",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "System Manager & Peripheral Control registers"
+    },
+    {
+      "name": "LOW_WORK_RAM",
+      "start": "0x00200000",
+      "size": "0x00100000",
+      "read": true,
+      "write": true,
+      "volatile": false,
+      "comment": "Low Work RAM, 1 MB, 16-bit bus"
+    },
+    {
+      "name": "CD_BLOCK",
+      "start": "0x05800000",
+      "size": "0x00001000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "CD Block registers"
+    },
+    {
+      "name": "SCSP_SOUND_RAM",
+      "start": "0x05A00000",
+      "size": "0x00080000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "SCSP sound RAM, 512 KB"
+    },
+    {
+      "name": "SCSP_REGS",
+      "start": "0x05B00000",
+      "size": "0x00001000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "SCSP registers"
+    },
+    {
+      "name": "VDP1_VRAM",
+      "start": "0x05C00000",
+      "size": "0x00080000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP1 VRAM, 512 KB"
+    },
+    {
+      "name": "VDP1_FRAMEBUFFER",
+      "start": "0x05C80000",
+      "size": "0x00040000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP1 frame buffer, 256 KB"
+    },
+    {
+      "name": "VDP1_REGS",
+      "start": "0x05D00000",
+      "size": "0x00000100",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP1 registers (16-bit)"
+    },
+    {
+      "name": "VDP2_VRAM",
+      "start": "0x05E00000",
+      "size": "0x00080000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP2 VRAM, 512 KB"
+    },
+    {
+      "name": "VDP2_COLOR_RAM",
+      "start": "0x05F00000",
+      "size": "0x00080000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP2 color RAM window; 4 KB of real RAM mirrored across the window"
+    },
+    {
+      "name": "VDP2_REGS",
+      "start": "0x05F80000",
+      "size": "0x00000100",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "VDP2 registers (16-bit)"
+    },
+    {
+      "name": "SCU_REGS",
+      "start": "0x05FE0000",
+      "size": "0x00001000",
+      "read": true,
+      "write": true,
+      "volatile": true,
+      "comment": "SCU registers + SCU DSP"
+    },
+    {
+      "name": "HIGH_WORK_RAM",
+      "start": "0x06000000",
+      "size": "0x00100000",
+      "read": true,
+      "write": true,
+      "volatile": false,
+      "comment": "High Work RAM, 1 MB, 32-bit bus; 1ST_READ.BIN loads at 0x06004000"
+    }
+  ]
+}

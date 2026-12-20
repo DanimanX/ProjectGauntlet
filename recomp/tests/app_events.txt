@@ -1,0 +1,39 @@
+# Scripted app test (firehearth --events): menu, rebinding, settings.ini, save states.
+# Run from a scratch folder holding a copy of settings.ini, starting from a gameplay state:
+#   fhrun disc.cue --native --inputs tests/gameplay_inputs.txt --frames 9200 --save-state-at 9199 g.fhs
+#   firehearth --hle-bios --load-state g.fhs --events app_events.txt --pad-log pad.txt --frames 400
+# Expect: settings.ini gets key_a=Space and pad_b=north; pad.txt shows A (bit 0x0400 low)
+# only on the 10 frames Space is held, nothing for Z, no other button (the Enter that
+# closes the menu must not reach the game); the frame number steps back once at the F4;
+# stderr says "State saved to slot 0", "State loaded from slot 0", "Slot 1: no state".
+# open the menu, go to INPUT, bind A to Space and B to the pad's North button
+10 key Escape
+12 key E
+14 key E
+16 key E
+18 key Down
+20 key Down
+22 key Down
+24 key Down
+26 key Down
+28 key Return
+30 key Space
+32 key Down
+34 key Return
+36 pad north
+# SYSTEM tab (cursor lands on Quit), up twice to "Save Settings & Resume"
+38 key E
+40 key Up
+42 key Up
+44 key Return
+# in game: Space now presses A, Z no longer does
+60 keydown Space
+70 keyup Space
+80 keydown Z
+90 keyup Z
+# save state in slot 0, move on, load it back
+100 key F2
+140 key F4
+# slot 1 is empty
+150 key F7
+152 key F4

@@ -1,0 +1,18 @@
+# Stage 12, party as the game sets it (three spells each): walk, each knight casts her spell.
+# Times in 1/60 s (run with --events-hz 60).
+20 keydown Up
+70 keyup Up
+90 keydown C
+96 keyup C
+170 keydown W
+176 keyup W
+200 keydown C
+206 keyup C
+280 keydown W
+286 keyup W
+310 keydown C
+316 keyup C
+390 keydown Left
+440 keyup Left
+460 keydown Z
+466 keyup Z

@@ -1,0 +1,1034 @@
+// ProjectGauntlet recomp host: Thunder Force V (Sega Saturn) running as native code.
+// Window, input, settings, in-game menu and the illustrated 16:9 bezel. The Saturn machine
+// (SH-2 recompiled code + interpreter fallback, VDP1/VDP2 renderers, SCSP, CD HLE) plugs in
+// behind this; until it does, the game area shows a test card.
+#define RG_SDL_MAIN 1
+#include "sdl_compat.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+extern "C" {
+#include "disc.h"
+#include "native.h"
+#include "saturn.h"
+#include "saturn_video.h"
+}
+#include "bezel.h"
+#ifdef FH_HAVE_GPU
+#include "gpu_video.h"
+extern "C" {
+#include "video_log.h"
+}
+#endif
+#include "menu.h"
+#include "settings.h"
+#include "telemetry.h"
+#include "audio_remaster.h"
+#include "cdda_player.h"
+#include "subtitles.h"
+#include "tex_pack.h"
+#ifndef FH_VERSION
+#define FH_VERSION "dev"
+#endif
+
+namespace fs = std::filesystem;
+
+static const char* const kNotice =
+    "ProjectGauntlet recompiles the program of Thunder Force V (Sega Saturn, Japan T-1811G). It does NOT include the game:\n"
+    "you need your own original disc, dumped to a .cue/.bin (or .iso) image, and must supply it yourself.\n"
+    "Nothing derived from the disc is shipped; do not redistribute disc images.\n";
+
+static bool has_ext(const std::string& p, const char* ext) {
+    if (p.size() < std::strlen(ext)) return false;
+    std::string tail = p.substr(p.size() - std::strlen(ext));
+    for (char& c : tail) c = (char)std::tolower((unsigned char)c);
+    return tail == ext;
+}
+
+static bool is_undub_name(const std::string& p) {
+    std::string lo = p;
+    for (char& c : lo) c = (char)std::tolower((unsigned char)c);
+    return lo.find("undub") != std::string::npos;
+}
+
+static std::string find_disc(const Settings& st, int argc, char** argv) {
+    for (int i = 1; i < argc; i++)
+        if (argv[i][0] != '-' && (has_ext(argv[i], ".cue") || has_ext(argv[i], ".iso"))) return argv[i];
+    if (!st.disc.empty()) return st.disc;
+    std::string fallback;
+    for (const char* dir : {".", "disc", "roms"}) {
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file() || !has_ext(e.path().string(), ".cue")) continue;
+            const std::string p = e.path().string();
+            if (st.audio_lang == 0 && is_undub_name(p)) return p;  // prefer Undub for default Japanese audio
+            if (fallback.empty()) fallback = p;
+        }
+    }
+    return fallback;
+}
+
+// Look for a complementary disc (Undub when primary is USA, or USA when primary is Undub)
+// so Audio Language can switch live between Japanese and English voices/FMVs.
+static std::string find_alt_disc(const Settings& st, const std::string& primary_path, bool primary_is_undub) {
+    if (!st.alt_disc.empty() && st.alt_disc != primary_path) return st.alt_disc;
+    std::vector<fs::path> dirs = {".", "disc", "roms"};
+    std::error_code ec;
+    fs::path pdir = fs::path(primary_path).parent_path();
+    if (!pdir.empty()) {
+        dirs.push_back(pdir);
+        if (pdir.has_parent_path()) dirs.push_back(pdir.parent_path());
+    }
+    for (const fs::path& d : dirs) {
+        for (const auto& e : fs::directory_iterator(d, ec)) {
+            if (e.is_directory(ec)) {
+                for (const auto& sub : fs::directory_iterator(e.path(), ec)) {
+                    if (!sub.is_regular_file(ec) || !has_ext(sub.path().string(), ".cue")) continue;
+                    const std::string sp = sub.path().string();
+                    if (sp == primary_path) continue;
+                    if (primary_is_undub != is_undub_name(sp)) return sp;
+                }
+            } else if (e.is_regular_file(ec) && has_ext(e.path().string(), ".cue")) {
+                const std::string sp = e.path().string();
+                if (sp == primary_path) continue;
+                if (primary_is_undub != is_undub_name(sp)) return sp;
+            }
+        }
+    }
+    return {};
+}
+
+// Packaged builds (FH_PACKAGE: AppImage, macOS app, Windows zip, PortMaster) keep settings.ini,
+// save states, backup RAM and disc/ in one folder of their own, whatever folder they were
+// started from: next to the executable when portable.txt or settings.ini is there (Windows zip,
+// PortMaster), otherwise the user's data folder (SDL_GetPrefPath). Paths given on the command
+// line are made absolute first. Development builds stay in the working folder.
+static std::string g_data_dir;
+static std::vector<std::string> g_abs_args;
+static void enter_data_dir(int& argc, char**& argv) {
+#ifdef FH_PACKAGE
+    std::error_code ec;
+    const char* base = SDL_GetBasePath();
+    fs::path exe = base ? fs::path(base) : fs::current_path(ec);
+    fs::path dir;
+    if (fs::exists(exe / "portable.txt", ec) || fs::exists(exe / "settings.ini", ec)) {
+        dir = exe;
+    } else if (char* pref = SDL_GetPrefPath("ProjectGauntlet", "ProjectGauntlet")) {
+        dir = pref;
+        SDL_free(pref);
+    } else {
+        return;
+    }
+    g_abs_args.assign(argv, argv + argc);
+    for (size_t i = 1; i < g_abs_args.size(); i++) {
+        std::string& a = g_abs_args[i];
+        const std::string& prev = g_abs_args[i - 1];
+        const bool out_path = prev == "--screenshot" || prev == "--record" || prev == "--pad-log" ||
+                              prev == "--events" || prev == "--load-state";
+        if (!a.empty() && a[0] != '-' && (out_path || fs::exists(a, ec))) a = fs::absolute(a, ec).string();
+    }
+    static std::vector<char*> ptrs;
+    ptrs.clear();
+    for (std::string& a : g_abs_args) ptrs.push_back(a.data());
+    ptrs.push_back(nullptr);
+    argv = ptrs.data();
+    fs::create_directories(dir / "disc", ec);
+    fs::current_path(dir, ec);
+    if (!ec) g_data_dir = dir.string();
+#else
+    (void)argc; (void)argv;
+#endif
+}
+
+// No disc found: say where it goes and, with SDL3, offer a file picker. Returns the chosen path.
+static std::string ask_for_disc() {
+    const std::string where = g_data_dir.empty() ? std::string("disc/ next to the executable")
+                                                 : (fs::path(g_data_dir) / "disc").string();
+    const std::string text =
+        "ProjectGauntlet needs your own Thunder Force V (Japan, T-1811G) disc, dumped to a .cue/.bin image.\n"
+        "Nothing from the game is included.\n\nChoose the .cue file, or put the image in:\n" + where;
+    if (!SDL_Init(SDL_INIT_VIDEO)) return "";
+#ifndef RG_SDL2
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Choose disc..."},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"},
+    };
+    SDL_MessageBoxData box{};
+    box.flags = SDL_MESSAGEBOX_INFORMATION;
+    box.title = "ProjectGauntlet: disc not found";
+    box.message = text.c_str();
+    box.numbuttons = 2;
+    box.buttons = buttons;
+    int pressed = 0;
+    if (!SDL_ShowMessageBox(&box, &pressed) || pressed != 1) return "";
+    struct Pick { bool done = false; std::string path; } pick;
+    static const SDL_DialogFileFilter filters[] = {{"Disc image (.cue, .iso)", "cue;iso"}};
+    SDL_ShowOpenFileDialog(
+        [](void* ud, const char* const* list, int) {
+            Pick* p = (Pick*)ud;
+            if (list && list[0]) p->path = list[0];
+            p->done = true;
+        },
+        &pick, nullptr, filters, 1, g_data_dir.empty() ? nullptr : g_data_dir.c_str(), false);
+    while (!pick.done) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {}
+        SDL_Delay(10);
+    }
+    return pick.path;
+#else
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "ProjectGauntlet: disc not found", text.c_str(), nullptr);
+    return "";
+#endif
+}
+
+static std::vector<std::string> asset_dirs(const char* argv0) {
+    std::vector<std::string> d = {"assets/bezel"};
+    fs::path exe = fs::path(argv0).parent_path();
+    if (!exe.empty()) d.push_back((exe / "assets/bezel").string());
+    if (const char* base = SDL_GetBasePath()) {                 // packaged builds: next to the executable,
+        d.push_back((fs::path(base) / "assets/bezel").string());           // in a macOS bundle's Resources,
+        d.push_back((fs::path(base) / "../Resources/assets/bezel").string());
+        d.push_back((fs::path(base) / "../share/projectgauntlet/assets/bezel").string());
+    }
+#ifdef FH_ASSET_DIR
+    d.push_back(std::string(FH_ASSET_DIR) + "/bezel");
+#endif
+    return d;
+}
+
+// Opens the disc, checks it is the build this recompilation targets and prints what it found.
+static bool open_disc(disc_t& d, const std::string& path, bool verbose) {
+    char err[512];
+    if (disc_open(&d, path.c_str(), err, sizeof err)) {
+        std::fprintf(stderr, "FireHearth: %s\n", err);
+        return false;
+    }
+    char name[64];
+    uint32_t lba = 0, size = 0;
+    if (disc_boot_file(&d, name, sizeof name, &lba, &size)) {
+        std::fprintf(stderr, "FireHearth: %s has no boot executable\n", path.c_str());
+        disc_close(&d);
+        return false;
+    }
+    uint8_t* boot = disc_load(&d, lba, size);
+    const uint32_t crc = boot ? disc_crc32(boot, size) : 0;
+    std::free(boot);
+    if (verbose) {
+        std::printf("disc: %s\n  %s %s %s area %s \"%s\"\n  tracks: %d (", path.c_str(), d.ip.product, d.ip.version,
+                    d.ip.date, d.ip.area, d.ip.title, d.ntracks);
+        int audio = 0;
+        for (int i = 0; i < d.ntracks; i++) audio += d.track[i].audio;
+        std::printf("1 data, %d CD-DA)\n  boot: %s, %u bytes, crc32 %08x\n", audio, name, size, crc);
+    }
+    if (crc != DISC_BOOT_CRC32_USA) {
+        std::fprintf(stderr, "ProjectGauntlet: this disc's program (crc32 %08x) is not the Japan release (T-1811G) the\n"
+                             "recompiled code was built from. Only that version is supported.\n", crc);
+        disc_close(&d);
+        return false;
+    }
+    return true;
+}
+
+static SDL_FRect plain_game_rect(int ow, int oh, int aspect) {
+    if (aspect == 2) return SDL_FRect{0, 0, (float)ow, (float)oh}; // Full Screen: resize up to fill entire screen
+    if (aspect == 3) {                                             // 16:9 Widescreen
+        float h = (float)oh, w = h * 16.0f / 9.0f;
+        if (w > (float)ow) { w = (float)ow; h = w * 9.0f / 16.0f; }
+        return SDL_FRect{std::floor(((float)ow - w) * 0.5f), std::floor(((float)oh - h) * 0.5f), std::floor(w), std::floor(h)};
+    }
+    float h = (float)oh, w = h * 4.0f / 3.0f;
+    if (w > (float)ow) { w = (float)ow; h = w * 0.75f; }
+    if (aspect == 1) {                        // whole multiples of the 224 source lines
+        const int n = std::max(1, (int)(h / SAT_HEIGHT));
+        h = (float)(n * SAT_HEIGHT);
+        w = h * 4.0f / 3.0f;
+    }
+    return SDL_FRect{std::floor(((float)ow - w) * 0.5f), std::floor(((float)oh - h) * 0.5f), w, h};
+}
+
+// Renders one complete output picture: bezel art, game, bezel effects, scanlines, overlays.
+struct Frame {
+    BezelRenderer bezel;
+    SDL_Texture* game = nullptr;
+    int gw = SAT_WIDTH, gh = SAT_HEIGHT;      // size of the current game picture
+    int tex_w = 0, tex_h = 0;
+    bool live = false;                        // a machine is supplying pictures
+    std::vector<uint32_t> px = std::vector<uint32_t>((size_t)SAT_WIDTH * SAT_HEIGHT);
+
+    // Latest picture from the VDP2 (0x00RRGGBB, w x h).
+    void set_picture(const uint32_t* src, int w, int h) {
+        if (!src || w <= 0 || h <= 0) return;
+        gw = w; gh = h; live = true;
+        px.resize((size_t)w * h);
+        for (size_t i = 0; i < px.size(); i++) px[i] = 0xFF000000u | src[i];
+    }
+
+    // Where the game picture goes for this output size.
+    SDL_FRect game_rect(int ow, int oh, const Settings& st) const {
+        BezelConfig bc;
+        bc.enabled = st.bezel; bc.anim = st.bezel_anim; bc.hud = st.bezel_hud; bc.scanlines = st.scanlines;
+        return bezel.is_active(ow, oh, bc) ? bezel.compute_game_rect(ow, oh, bc) : plain_game_rect(ow, oh, st.aspect);
+    }
+
+    // gpu_pic: the GPU renderer's picture (already filtered); nullptr = the software picture.
+    // gpu_crt: the CRT look is already in gpu_pic, so no scanlines are drawn over it.
+    void draw(SDL_Renderer* ren, int ow, int oh, const Settings& st, const GameTelemetry& tel, float t,
+              SDL_Texture* gpu_pic = nullptr, bool gpu_crt = false, const SubtitleEngine* subs = nullptr) {
+        SDL_Texture* pic = gpu_pic;
+        if (!pic) {
+            if (!live && !game) sat_test_card(px.data());
+            if (!game || tex_w != gw || tex_h != gh) {
+                if (game) SDL_DestroyTexture(game);
+                game = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, gw, gh);
+                tex_w = gw; tex_h = gh;
+            }
+            SDL_UpdateTexture(game, nullptr, px.data(), gw * 4);
+            pic = game;
+        }
+        SDL_SetTextureScaleMode(pic, st.linear ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
+
+        BezelConfig bc;
+        bc.enabled = st.bezel; bc.anim = st.bezel_anim; bc.hud = st.bezel_hud; bc.scanlines = st.scanlines;
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+        SDL_RenderClear(ren);
+        SDL_FRect dst = game_rect(ow, oh, st);
+        bezel.render_back(ren, ow, oh, bc);
+        SDL_RenderTexture(ren, pic, nullptr, &dst);
+        if (!gpu_crt) draw_scanlines(ren, dst, gh, st.scanlines);
+        if (subs) subs->render(ren, dst);
+        bezel.render_front(ren, ow, oh, tel, bc, t);
+        if (live || gpu_pic) return;
+
+        // Without a machine (bezel preview): caption inside the game area.
+        const int k = std::max(1, (int)(dst.h / 240.0f));
+        SDL_SetRenderScale(ren, (float)k, (float)k);
+        SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+        const char* msg = "Bezel preview: no game running";
+        SDL_RenderDebugText(ren, (dst.x + dst.w * 0.5f) / (float)k - 4.0f * (float)std::strlen(msg),
+                            (dst.y + dst.h * 0.88f) / (float)k, msg);
+        SDL_SetRenderScale(ren, 1.0f, 1.0f);
+    }
+    void release() {
+        if (game) { SDL_DestroyTexture(game); game = nullptr; }
+        bezel.release();
+    }
+};
+
+// Saturn standard pad word (active low): keyboard and every connected gamepad, OR-ed together,
+// through the bindings in settings.ini (input_map.h); the left stick also drives the D-pad.
+static bool pad_input_down(SDL_Gamepad* g, int p) {
+    if (p == kPadL2) return SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+    if (p == kPadR2) return SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+    return p >= 0 && p < 15 && SDL_GetGamepadButton(g, (SDL_GamepadButton)p);
+}
+
+// Keys held, kept from the key events (SDL releases every key when the window loses focus),
+// so that --events scripts drive the pad exactly like a player.
+static bool g_keys[SDL_SCANCODE_COUNT];
+
+static uint16_t read_gamepad(SDL_Gamepad* g, const Settings& st) {
+    uint16_t on = 0;
+    for (int b = 0; b < SB_COUNT; b++)
+        if (pad_input_down(g, st.pad[b])) on |= kSatButtons[b].bit;
+    const int ax = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), ay = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+    if (ax > 16000) on |= kSatButtons[SB_RIGHT].bit;
+    if (ax < -16000) on |= kSatButtons[SB_LEFT].bit;
+    if (ay > 16000) on |= kSatButtons[SB_DOWN].bit;
+    if (ay < -16000) on |= kSatButtons[SB_UP].bit;
+    return on;
+}
+
+static uint16_t read_pad_port(const std::vector<SDL_Gamepad*>& pads, const Settings& st, int port) {
+    uint16_t on = 0;
+    if (port == 0) {
+        for (int b = 0; b < SB_COUNT; b++) {
+            if (st.key[b].empty()) continue;
+            const SDL_Scancode sc = SDL_GetScancodeFromName(st.key[b].c_str());
+            if (sc > SDL_SCANCODE_UNKNOWN && sc < SDL_SCANCODE_COUNT && g_keys[sc]) on |= kSatButtons[b].bit;
+        }
+        if (!pads.empty()) on |= read_gamepad(pads[0], st);
+    } else if (port == 1 && pads.size() >= 2) {
+        on |= read_gamepad(pads[1], st);
+    }
+    return (uint16_t)~on;
+}
+
+// The Saturn BIOS to boot through: the configured path; "hle" for none; empty to look for
+// the user's own dump (USA/Europe BIOS, which boots the USA disc) next to the game and in
+// RetroArch's system folder. 512 KiB files only.
+static std::string find_bios(const std::string& setting) {
+    namespace fs = std::filesystem;
+    if (setting == "hle") return {};
+    if (!setting.empty()) return setting;
+    std::vector<fs::path> dirs = {".", "bios", "system"};
+    if (const char* x = std::getenv("XDG_CONFIG_HOME")) dirs.push_back(fs::path(x) / "retroarch/system");
+    if (const char* h = std::getenv("HOME")) dirs.push_back(fs::path(h) / ".config/retroarch/system");
+    if (const char* a = std::getenv("APPDATA")) dirs.push_back(fs::path(a) / "RetroArch/system");
+    for (const fs::path& d : dirs)
+        for (const char* n : {"saturn_bios.bin", "mpr-17933.bin", "sega1003.bin"}) {
+            std::error_code ec;
+            const fs::path p = d / n;
+            if (fs::is_regular_file(p, ec) && fs::file_size(p, ec) == 512 * 1024) return p.string();
+        }
+    return {};
+}
+
+#ifdef FH_HAVE_GPU
+// The GPU renderer (phase 6): VDP1/VDP2 redrawn at N x by compute shaders, then xBR / CRT.
+// The SDL renderer that draws the bezel and the menu runs on the same GPU device.
+struct GpuHost {
+    SDL_GPUDevice* dev = nullptr;
+    GpuVideo video;
+    video_log_t* log = nullptr;
+    SDL_Texture* tex = nullptr;               // the picture as an SDL texture
+    SDL_GPUTexture* wrapped = nullptr;
+    int tw = 0, th = 0;
+    bool on() const { return log != nullptr; }
+    int render_scale(const Settings& st) const { return st.hd_textures ? 1 : st.render_scale; }
+    int xbr_scale(const Settings& st) const { return st.hd_textures ? std::max(2, st.render_scale) : 0; }
+    bool start(saturn_t* sat, const Settings& st) {
+        if (!video.init(dev, render_scale(st))) return false;
+        video.set_fmv_smooth(st.fmv_upscale);
+        log = vlog_create();
+        vlog_attach(sat, log);
+        return true;
+    }
+    void apply(saturn_t* sat, const Settings& st) {
+        video.set_fmv_smooth(st.fmv_upscale);
+        if (video.scale() != render_scale(st)) {
+            video.set_scale(render_scale(st));
+            vlog_attach(sat, log);                // the new framebuffers start from the machine's
+        }
+    }
+    // The picture to draw at dst (in output pixels), with the filters applied.
+    SDL_Texture* picture(SDL_Renderer* ren, SDL_GPUCommandBuffer* cb, const Settings& st, const SDL_FRect& dst) {
+        int w = 0, h = 0;
+        SDL_GPUTexture* t = video.post(cb, xbr_scale(st), st.scanlines, (int)dst.w, (int)dst.h, w, h);
+        if (!t) return nullptr;
+        if (!tex || t != wrapped || w != tw || h != th) {
+            if (tex) SDL_DestroyTexture(tex);
+            SDL_PropertiesID p = SDL_CreateProperties();
+            SDL_SetPointerProperty(p, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, t);
+            SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_ABGR8888);
+            SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w);
+            SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h);
+            tex = SDL_CreateTextureWithProperties(ren, p);
+            SDL_DestroyProperties(p);
+            wrapped = t; tw = w; th = h;
+        }
+        return tex;
+    }
+    void release() {
+        if (tex) SDL_DestroyTexture(tex);
+        tex = nullptr;
+        video.shutdown();
+        if (log) vlog_destroy(log);
+        log = nullptr;
+    }
+};
+#endif
+
+static SDL_Renderer* create_renderer(SDL_Window* win, const std::string& pref, void** gpu_dev) {
+    SDL_Renderer* ren = nullptr;
+    *gpu_dev = nullptr;
+#ifdef FH_HAVE_GPU
+    if (pref == "auto" || pref == "gpu" || pref == "vulkan" || pref == "metal" || pref == "direct3d12") {
+        SDL_GPUShaderFormat fmts = SDL_GPU_SHADERFORMAT_SPIRV;
+#ifdef FH_HAVE_MSL
+        fmts |= SDL_GPU_SHADERFORMAT_MSL;
+#endif
+        if (SDL_GPUDevice* dev = SDL_CreateGPUDevice(fmts, false, nullptr)) {
+            ren = SDL_CreateGPURenderer(dev, win);
+            if (ren) { *gpu_dev = (void*)dev; return ren; }
+            std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
+            SDL_DestroyGPUDevice(dev);
+        } else {
+            std::fprintf(stderr, "GPU device: %s (using the software picture)\n", SDL_GetError());
+        }
+    }
+#endif
+    size_t pos = 0;
+    while (!ren && pos <= pref.size()) {
+        size_t c = pref.find(',', pos);
+        std::string name = pref.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+        if (!name.empty() && name != "auto") ren = SDL_CreateRenderer(win, name.c_str());
+        if (c == std::string::npos) break;
+        pos = c + 1;
+    }
+    if (!ren) ren = SDL_CreateRenderer(win, nullptr);
+    if (!ren) ren = SDL_CreateRenderer(win, "software");
+    return ren;
+}
+
+// --bezel-preview out.bmp [--with-menu [--menu-tab N [--menu-sel N]]] [--no-bezel] [--hp a,b,c] [--mp a,b,c]
+//   [--active k] [--casting k] [--spells n:s,n:s,n:s] [--time s]: one picture with
+// the software renderer, for checking the bezel layout without a display.
+static int bezel_preview(int argc, char** argv, const char* out_bmp) {
+    Settings st;
+    st.bezel = true;
+    st.aspect = 0;
+    GameTelemetry tel;
+    bool with_menu = false;
+    int menu_tab = 2, menu_sel = 0;
+    float t = 1.0f;
+    int ow = 1920, oh = 1080;
+    for (int j = 1; j < argc; j++) {
+        if (!std::strcmp(argv[j], "--with-menu")) with_menu = true;
+        else if (!std::strcmp(argv[j], "--menu-tab") && j + 1 < argc) menu_tab = std::atoi(argv[++j]);
+        else if (!std::strcmp(argv[j], "--menu-sel") && j + 1 < argc) menu_sel = std::atoi(argv[++j]);
+        else if (!std::strcmp(argv[j], "--no-bezel")) st.bezel = false;
+        else if (!std::strcmp(argv[j], "--scanlines") && j + 1 < argc) st.scanlines = std::atoi(argv[++j]);
+        else if (!std::strcmp(argv[j], "--time") && j + 1 < argc) t = (float)std::atof(argv[++j]);
+        else if (!std::strcmp(argv[j], "--size") && j + 1 < argc) std::sscanf(argv[++j], "%dx%d", &ow, &oh);
+        else if (!std::strcmp(argv[j], "--lives") && j + 1 < argc) { tel.valid = true; tel.lives = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--weapon") && j + 1 < argc) { tel.valid = true; tel.weapon = std::atoi(argv[++j]); tel.weapon_mask = 0x1F; }
+        else if (!std::strcmp(argv[j], "--speed") && j + 1 < argc) { tel.valid = true; tel.speed = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--craw") && j + 1 < argc) { tel.valid = true; tel.craw = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--overweapon") && j + 1 < argc) { tel.valid = true; tel.overweapon_energy = (float)std::atof(argv[++j]); tel.overweapon_active = tel.overweapon_energy >= 0.7f; }
+        else if (!std::strcmp(argv[j], "--boss")) { tel.valid = true; tel.boss_warning = true; }
+    }
+    if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
+    SDL_Window* w = SDL_CreateWindow("ProjectGauntlet preview", ow, oh, SDL_WINDOW_HIDDEN);
+    SDL_Renderer* r = w ? SDL_CreateRenderer(w, "software") : nullptr;
+    if (!r) { std::fprintf(stderr, "preview renderer failed: %s\n", SDL_GetError()); return 1; }
+    Frame fr;
+    if (!fr.bezel.load(asset_dirs(argv[0]), "gauntlet_16x9")) std::fprintf(stderr, "bezel artwork not found\n");
+    fr.draw(r, ow, oh, st, tel, t);
+    if (with_menu) { MenuUI m; m.tab = menu_tab; m.sel = menu_sel; m.render(r, ow, oh, st, FH_VERSION); }
+    int rc = 1;
+    if (SDL_Surface* sf = SDL_RenderReadPixels(r, nullptr)) { rc = SDL_SaveBMP(sf, out_bmp) ? 0 : 1; SDL_DestroySurface(sf); }
+    fr.release();
+    SDL_DestroyRenderer(r);
+    SDL_DestroyWindow(w);
+    SDL_Quit();
+    return rc;
+}
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--version")) { std::printf("ProjectGauntlet %s\n", FH_VERSION); return 0; }
+        if (!std::strcmp(argv[i], "--list-renderers")) {
+            if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
+            std::printf("video driver: %s\nrender drivers:", SDL_GetCurrentVideoDriver());
+            for (int k = 0; k < SDL_GetNumRenderDrivers(); k++) std::printf(" %s", SDL_GetRenderDriver(k));
+            std::printf("\n");
+            return 0;
+        }
+        if (!std::strcmp(argv[i], "--bezel-preview") && i + 1 < argc) return bezel_preview(argc, argv, argv[i + 1]);
+    }
+
+    enter_data_dir(argc, argv);
+    Settings st;
+    st.load("settings.ini");
+    std::fprintf(stderr, "%s", kNotice);
+    if (!g_data_dir.empty()) std::fprintf(stderr, "FireHearth: data folder %s\n", g_data_dir.c_str());
+    std::string disc_path = find_disc(st, argc, argv);
+    bool headless_run = false;
+    for (int i = 1; i < argc; i++) if (!std::strcmp(argv[i], "--check") || !std::strcmp(argv[i], "--frames")) headless_run = true;
+    if (disc_path.empty() && !headless_run) disc_path = ask_for_disc();
+    if (disc_path.empty()) {
+        std::fprintf(stderr, "ProjectGauntlet: disc not found. Pass your Thunder Force V (Japan) .cue as an argument,\n"
+                             "put it next to the executable or in disc/, or set disc= in settings.ini.\n");
+        return 1;
+    }
+    disc_t disc;
+    bool check_only = false;
+    for (int i = 1; i < argc; i++) if (!std::strcmp(argv[i], "--check")) check_only = true;
+    if (!open_disc(disc, disc_path, true)) {
+        if (!headless_run && SDL_Init(SDL_INIT_VIDEO))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "ProjectGauntlet",
+                                     ("This is not the Thunder Force V (Japan, T-1811G) disc ProjectGauntlet was made for, or it cannot be read:\n" +
+                                      disc_path + "\n\nThe disc= line in settings.ini is cleared; start again to choose another.").c_str(), nullptr);
+        st.disc.clear();
+        st.save("settings.ini");
+        return 1;
+    }
+    if (check_only) { disc_close(&disc); return 0; }
+    st.disc = disc_path;
+    bool interpret = false, benchmark = false, av_stats = false;
+    long max_frames = -1;                      // --frames N: quit after N frames (headless tests)
+    const char* start_state = nullptr;         // --load-state F: start from a save state
+    const char* events_path = nullptr;         // --events F: scripted key/pad events (tests)
+    const char* pad_log_path = nullptr;        // --pad-log F: the pad word of every machine frame
+    const char* shot = nullptr;                // --screenshot F: save the last picture as BMP
+    const char* rec_dir = nullptr;             // --record DIR: every shown picture (menu included) as DIR/NNNNNN.bmp
+    const char* dump_tex_dir = nullptr;        // --dump-textures DIR: dump unique frames/sprites as BMP for HD packs
+    int rec_w = 960, rec_h = 540, rec_every = 1;  // --record-size WxH, --record-every N (shown pictures)
+    double rec_fps = 0, events_hz = 0;            // --record-fps N, --events-hz N: wall-clock timing
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--interpret")) interpret = true;
+        else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = std::atol(argv[++i]);
+        else if (!std::strcmp(argv[i], "--load-state") && i + 1 < argc) start_state = argv[++i];
+        else if (!std::strcmp(argv[i], "--events") && i + 1 < argc) events_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--pad-log") && i + 1 < argc) pad_log_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) shot = argv[++i];
+        else if (!std::strcmp(argv[i], "--record") && i + 1 < argc) rec_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--dump-textures") && i + 1 < argc) dump_tex_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--record-size") && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &rec_w, &rec_h);
+        else if (!std::strcmp(argv[i], "--record-every") && i + 1 < argc) rec_every = std::max(1, std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--record-fps") && i + 1 < argc) rec_fps = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--events-hz") && i + 1 < argc) events_hz = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bios") && i + 1 < argc) st.bios = argv[++i];
+        else if (!std::strcmp(argv[i], "--hle-bios")) st.bios = "hle";
+        else if (!std::strcmp(argv[i], "--software-video")) st.renderer = "software";
+        else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) st.render_scale = std::clamp(std::atoi(argv[++i]), 1, 8);
+        else if (!std::strcmp(argv[i], "--benchmark")) benchmark = true;   // no vsync, no pacing; report frame times
+        else if (!std::strcmp(argv[i], "--av-stats")) av_stats = true;     // report pacing and audio queue at exit
+    }
+    long frame_no = 0;
+    double bench_ms = 0;
+    long bench_n = 0;
+
+    char merr[512];
+    // The game boots through the user's own BIOS when there is one; the built-in HLE BIOS
+    // is the fallback. The original BIOS keeps its own raw backup RAM file.
+    const std::string bios = find_bios(st.bios);
+    saturn_t* sat = nullptr;
+    if (!bios.empty()) {
+        sat = saturn_create_ex(&disc, "backup-bios.ram", bios.c_str(), merr, sizeof merr);
+        if (sat) std::fprintf(stderr, "bios: %s\n", bios.c_str());
+        else std::fprintf(stderr, "bios: %s: %s (using the built-in HLE BIOS)\n", bios.c_str(), merr);
+    }
+    if (!sat) {
+        sat = saturn_create_ex(&disc, "backup.ram", nullptr, merr, sizeof merr);
+        if (!sat) { std::fprintf(stderr, "FireHearth: %s\n", merr); disc_close(&disc); return 1; }
+        std::fprintf(stderr, "bios: built-in HLE%s\n", st.bios == "hle" ? "" : " (no Saturn BIOS found)");
+    }
+    if (interpret) std::fprintf(stderr, "cpu: SH-2 interpreter (--interpret)\n");
+    else if (native_attach(sat, NATIVE_ON, merr, sizeof merr)) std::fprintf(stderr, "cpu: SH-2 interpreter: %s\n", merr);
+    else std::fprintf(stderr, "cpu: native code (%d recompiled blocks)\n", fh_native_block_count);
+
+    // Connect Fast CD Loading, CD-DA replacement (music/trackNN.flac|ogg|wav), and JP/EN audio overlay.
+    const bool primary_is_undub = std::strstr(disc.ip.area, "J") != nullptr || is_undub_name(disc_path);
+    disc_t alt_disc_obj{};
+    bool has_alt_disc = false;
+    const std::string alt_path = find_alt_disc(st, disc_path, primary_is_undub);
+    if (!alt_path.empty()) {
+        char aerr[256];
+        if (disc_open(&alt_disc_obj, alt_path.c_str(), aerr, sizeof aerr) == 0) {
+            has_alt_disc = true;
+            sat->audio_disc = &alt_disc_obj;
+            std::fprintf(stderr, "audio overlay disc: %s\n", alt_path.c_str());
+        }
+    }
+    CddaPlayer cdda_player;
+    {
+        std::vector<std::string> mdirs = {"music", "."};
+        fs::path exe = fs::path(argv[0]).parent_path();
+        if (!exe.empty()) mdirs.push_back((exe / "music").string());
+        cdda_player.search_dirs = std::move(mdirs);
+    }
+    sat->cdda_ctx = &cdda_player;
+    sat->cdda_read = [](void* ctx, int track, uint32_t sector_off, int16_t* out) -> int {
+        return static_cast<CddaPlayer*>(ctx)->read_sector(track, sector_off, out) ? 1 : 0;
+    };
+    SubtitleEngine subs;
+    {
+        std::vector<std::string> sdirs = {"subtitles", "."};
+        fs::path exe = fs::path(argv[0]).parent_path();
+        if (!exe.empty()) sdirs.push_back((exe / "subtitles").string());
+        subs.search_dirs = std::move(sdirs);
+    }
+    TexPack tex_pack;
+    if (dump_tex_dir) tex_pack.dump_dir = dump_tex_dir;
+    auto sync_machine_settings = [&]() {
+        sat->cdb.fast = st.fast_cd ? 1 : 0;
+        cdda_player.enabled = st.cdda_replace;
+        if (!st.cdda_replace) cdda_player.clear();
+        tex_pack.enabled = st.hd_textures;
+        const bool want_jp = (st.audio_lang == 0);
+        sat->audio_overlay_on = (has_alt_disc && (want_jp != primary_is_undub)) ? 1 : 0;
+    };
+    sync_machine_settings();
+
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
+    const int init_h = 240 * st.window_scale;
+    const int init_w = (st.bezel || st.aspect == 2 || st.aspect == 3) ? init_h * 16 / 9 : init_h * 4 / 3;
+    SDL_Window* win = SDL_CreateWindow("Thunder Force V - ProjectGauntlet " FH_VERSION, init_w, init_h,
+                                       SDL_WINDOW_RESIZABLE | (st.fullscreen ? RG_WINDOW_FULLSCREEN : 0));
+    if (!win) { std::fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
+    void* gpu_dev = nullptr;
+    SDL_Renderer* ren = create_renderer(win, st.renderer, &gpu_dev);
+    if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
+    SDL_SetRenderVSync(ren, benchmark ? 0 : 1);
+#ifdef FH_HAVE_GPU
+    GpuHost gh;
+    gh.dev = (SDL_GPUDevice*)gpu_dev;
+    if (gh.dev && !gh.start(sat, st)) {
+        std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
+        gh.release();
+    }
+    if (gh.on()) std::fprintf(stderr, "video: GPU (%s), %dx\n", SDL_GetGPUDeviceDriver(gh.dev), gh.video.scale());
+    else
+#endif
+        std::fprintf(stderr, "video: software, renderer %s\n", SDL_GetRendererName(ren));
+
+    Frame fr;
+    if (!fr.bezel.load(asset_dirs(argv[0]), "gauntlet_16x9"))
+        std::fprintf(stderr, "bezel artwork not found (assets/bezel/gauntlet_16x9.ini): running without bezel\n");
+
+    // Sound: the SCSP mix at 44.1 kHz, scaled by volume and boost, through the optional Audio
+    // Remaster pass (audio_remaster.h), then a soft limiter.
+    auto audio = (max_frames < 0 || av_stats) ? rg_audio_open(44100) : nullptr;
+    if (max_frames < 0 && !audio) std::fprintf(stderr, "audio: %s (running silent)\n", SDL_GetError());
+    std::vector<int16_t> pcm(8192 * 2);
+    std::vector<float> pcmf(8192 * 2);
+    AudioRemaster remaster(44100);             // optional mastering pass (menu: Audio Engine)
+    long emu_frames = 0, av_underruns = 0, av_drops = 0, presented = 0;
+    int av_qmin = 1 << 30, av_qmax = 0;
+    auto push_audio = [&]() {
+        const int n = scsp_take_samples(sat, pcm.data(), (int)pcm.size() / 2);
+        if (!audio || n <= 0) return;
+        const float gain = (float)st.volume / 100.0f * std::pow(10.0f, (float)st.boost_db / 20.0f);
+        remaster.process(pcm.data(), pcmf.data(), (size_t)n, st.audio_remaster, gain);
+        for (int i = 0; i < n * 2; i++) {
+            const float x = pcmf[i];
+            const float m = std::fabs(x);                                  // linear to 0.5, then tanh knee to 1.0
+            const float y = m < 0.5f ? m : 0.5f + 0.5f * std::tanh((m - 0.5f) * 2.0f);
+            pcm[i] = (int16_t)std::lrint((x < 0 ? -y : y) * 32767.0f);
+        }
+        const int q = SDL_GetAudioStreamQueued(audio);
+        if (emu_frames > 60) {
+            if (q == 0) av_underruns++;
+            av_qmin = std::min(av_qmin, q);
+            av_qmax = std::max(av_qmax, q);
+        }
+        if (q > 44100 * 4 / 5) { av_drops++; return; }                   // over ~200 ms behind: drop to keep latency
+        SDL_PutAudioStreamData(audio, pcm.data(), n * 4);
+    };
+    // Pacing: the machine makes 735 samples (1/60 s) per frame, so it runs to the audio
+    // clock: a frame whenever less than kAudioTarget is queued, whatever the display's
+    // refresh rate (vsync only decides how often the picture is shown). Without an audio
+    // device it follows the wall clock at 60 Hz.
+    constexpr int kAudioTarget = 44100 * 4 * 60 / 1000;                    // 60 ms
+    const double kFrameNs = 1e9 * 735.0 / 44100.0;
+    double wall_due = 0;
+    Uint64 wall_t0 = 0;
+    auto frames_due = [&]() -> int {
+        if (benchmark) return 1;
+        if (audio) {
+            const int q = SDL_GetAudioStreamQueued(audio);
+            return q < kAudioTarget / 2 ? 2 : q < kAudioTarget ? 1 : 0;
+        }
+        const Uint64 now = SDL_GetTicksNS();
+        if (!wall_t0) wall_t0 = now;
+        const double want = (double)(now - wall_t0) / kFrameNs;
+        if (want - wall_due > 4) wall_due = want - 1;                      // fell far behind: don't race to catch up
+        int n = 0;
+        while (n < 2 && wall_due < want) { wall_due += 1; n++; }
+        return n;
+    };
+
+    GameTelemetry tel;                         // party HP/MP from work RAM, for the bezel
+    TelemetryReader treader;
+    MenuUI menu_ui;
+    bool menu = false, running = true;
+    std::vector<SDL_Gamepad*> pads;
+    const Uint64 t_start = SDL_GetTicksNS();
+    Uint64 fps_t0 = t_start;
+    int fps_frames = 0;
+    double fps = 0;
+
+    // Save states: F2 saves, F4 loads, F6/F7 pick the slot (0-9); files in states/.
+    int slot = 0;
+    std::string osd;
+    Uint64 osd_until = 0;
+    auto notify = [&](const std::string& m) { osd = m; osd_until = SDL_GetTicksNS() + 2500000000ull; std::fprintf(stderr, "%s\n", m.c_str()); };
+    auto state_path = [&]() {
+        char p[64];
+        std::snprintf(p, sizeof p, "states/gauntlet-%s-%d.pgs", sat->real_bios ? "bios" : "hle", slot);
+        return std::string(p);
+    };
+    auto save_state = [&]() {
+        std::error_code ec;
+        fs::create_directories("states", ec);
+        char serr[200];
+        if (saturn_save_state(sat, state_path().c_str(), serr, sizeof serr)) notify(std::string("Save failed: ") + serr);
+        else notify("State saved to slot " + std::to_string(slot));
+    };
+    auto load_state = [&]() {
+        char serr[200];
+        if (saturn_load_state(sat, state_path().c_str(), serr, sizeof serr)) { notify("Slot " + std::to_string(slot) + ": " + serr); return; }
+#ifdef FH_HAVE_GPU
+        if (gh.on()) { vlog_attach(sat, gh.log); vlog_resync_all(sat); }   // GPU framebuffers: all words again
+#endif
+        if (audio) rg_audio_clear(audio);
+        remaster.reset();
+        scsp_take_samples(sat, pcm.data(), (int)pcm.size() / 2);
+        fr.set_picture(sat->vdp2.frame, sat->vdp2.frame_w, sat->vdp2.frame_h);
+        treader.reset();
+        notify("State loaded from slot " + std::to_string(slot));
+    };
+
+    if (start_state) {
+        char serr[200];
+        if (saturn_load_state(sat, start_state, serr, sizeof serr)) { std::fprintf(stderr, "load state: %s\n", serr); return 1; }
+#ifdef FH_HAVE_GPU
+        if (gh.on()) vlog_attach(sat, gh.log);
+#endif
+        std::fprintf(stderr, "state loaded: frame %lld\n", (long long)sat->frame_count);
+    }
+
+    auto apply = [&](const MenuAction& a) {
+        if (a.toggle_fullscreen) SDL_SetWindowFullscreen(win, st.fullscreen);
+#ifdef FH_HAVE_GPU
+        if (gh.on()) gh.apply(sat, st);
+#endif
+        if (a.machine_changed) sync_machine_settings();
+        if (a.close_menu) menu = false;
+        if (a.quit_app) running = false;
+    };
+
+    // --events: "<loop> key|keydown|keyup <SDL scancode name>" or "<loop> pad <south|east|...>",
+    // <loop> counting main-loop iterations (shown pictures, the menu included). "key" and "pad"
+    // press on that iteration and release on the next one.
+    struct ScriptEvent { long at; SDL_Event e; };
+    std::vector<ScriptEvent> script;
+    if (events_path) {
+        FILE* f = std::fopen(events_path, "r");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", events_path); return 1; }
+        char line[256], what[32], name[64];
+        long at = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || std::sscanf(line, "%ld %31s %63[^\r\n]", &at, what, name) != 3) continue;
+            const std::string w = what;
+            if (w == "pad") {
+                const int b = pad_input_from_name(name);
+                if (b < 0 || b >= 15) { std::fprintf(stderr, "events: unknown pad button %s\n", name); return 1; }
+                script.push_back({at, rg_pad_event(b, true)});
+                script.push_back({at + 1, rg_pad_event(b, false)});
+                continue;
+            }
+            const SDL_Scancode sc = SDL_GetScancodeFromName(name);
+            if (sc == SDL_SCANCODE_UNKNOWN) { std::fprintf(stderr, "events: unknown key %s\n", name); return 1; }
+            if (w == "key" || w == "keydown") script.push_back({at, rg_key_event(sc, true)});
+            if (w == "key") script.push_back({at + 1, rg_key_event(sc, false)});
+            if (w == "keyup") script.push_back({at, rg_key_event(sc, false)});
+        }
+        std::fclose(f);
+    }
+    FILE* pad_log = pad_log_path ? std::fopen(pad_log_path, "w") : nullptr;
+    long loop_i = 0;
+    long ev_tick_prev = -1;                    // --events-hz: last tick whose events were sent
+    const Uint64 loop_t0 = SDL_GetTicksNS();
+    long rec_n = 0;                            // --record-fps: pictures written so far
+
+    bool menu_was = false;
+    while (running) {
+        if (events_hz > 0) {
+            // event times in ticks of 1/HZ s of wall-clock time, whatever the display's refresh rate
+            const long tick = (long)((double)(SDL_GetTicksNS() - loop_t0) * events_hz / 1e9);
+            for (ScriptEvent& se : script) if (se.at > ev_tick_prev && se.at <= tick) SDL_PushEvent(&se.e);
+            ev_tick_prev = tick;
+        } else {
+            for (ScriptEvent& se : script) if (se.at == loop_i) SDL_PushEvent(&se.e);
+        }
+        loop_i++;
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+                const int sc = (int)RG_EV_SCANCODE(e);
+                if (sc > 0 && sc < SDL_SCANCODE_COUNT) g_keys[sc] = e.type == SDL_EVENT_KEY_DOWN;
+            }
+            if (e.type == SDL_EVENT_QUIT) running = false;
+            else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+                if (SDL_Gamepad* g = SDL_OpenGamepad(RG_EV_PAD_WHICH(e))) pads.push_back(g);
+            } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                for (size_t i = 0; i < pads.size(); i++)
+                    if (SDL_GetGamepadID(pads[i]) == RG_EV_PAD_WHICH(e)) { SDL_CloseGamepad(pads[i]); pads.erase(pads.begin() + (long)i); break; }
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && menu && menu_ui.capture >= 0) {
+                st.pad[menu_ui.capture] = RG_EV_BTN(e);      // INPUT tab: bind this button
+                menu_ui.capture = -1;
+            } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && menu && menu_ui.capture >= 0) {
+                const int ax = RG_EV_AXIS(e);
+                if (RG_EV_AXIS_VALUE(e) > 16000 && (ax == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || ax == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+                    st.pad[menu_ui.capture] = ax == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kPadL2 : kPadR2;
+                    menu_ui.capture = -1;
+                }
+            } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && menu && menu_ui.capture >= 0) {
+                const SDL_Keycode k = RG_EV_KEY(e);
+                if (k == SDLK_BACKSPACE || k == SDLK_DELETE) st.key[menu_ui.capture].clear();
+                else if (k != SDLK_ESCAPE) st.key[menu_ui.capture] = SDL_GetScancodeName(RG_EV_SCANCODE(e));
+                menu_ui.capture = -1;
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                const int b = RG_EV_BTN(e);
+                SDL_Gamepad* g = nullptr;
+                for (SDL_Gamepad* p : pads) if (SDL_GetGamepadID(p) == RG_EV_BTN_WHICH(e)) g = p;
+                const bool combo = g && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_START) && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK);
+                if (b == SDL_GAMEPAD_BUTTON_GUIDE || combo) { menu = !menu; if (menu) menu_ui.open(); }
+                else if (menu) {
+                    if (b == SDL_GAMEPAD_BUTTON_DPAD_UP) apply(menu_ui.handle_key(SDLK_UP, st));
+                    else if (b == SDL_GAMEPAD_BUTTON_DPAD_DOWN) apply(menu_ui.handle_key(SDLK_DOWN, st));
+                    else if (b == SDL_GAMEPAD_BUTTON_DPAD_LEFT) apply(menu_ui.handle_key(SDLK_LEFT, st));
+                    else if (b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) apply(menu_ui.handle_key(SDLK_RIGHT, st));
+                    else if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) menu_ui.prev_tab();
+                    else if (b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) menu_ui.next_tab();
+                    else if (b == SDL_GAMEPAD_BUTTON_SOUTH) apply(menu_ui.handle_key(SDLK_RETURN, st));
+                    else if (b == SDL_GAMEPAD_BUTTON_EAST) menu = false;
+                }
+            } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+                const SDL_Keycode k = RG_EV_KEY(e);
+                if (k == SDLK_ESCAPE || k == SDLK_TAB) { menu = !menu; if (menu) menu_ui.open(); }
+                else if (k == SDLK_F2 && !menu) save_state();
+                else if (k == SDLK_F4 && !menu) load_state();
+                else if (k == SDLK_F6 || k == SDLK_F7) { slot = (slot + (k == SDLK_F7 ? 1 : 9)) % 10; notify("Slot " + std::to_string(slot)); }
+                else if (k == SDLK_F11) { st.fullscreen = !st.fullscreen; SDL_SetWindowFullscreen(win, st.fullscreen); }
+                else if (menu) apply(menu_ui.handle_key(k, st));
+            }
+        }
+
+        if (menu != menu_was) {
+            if (audio) rg_audio_pause(audio, menu);
+            // the key that closed the menu (Enter, Esc...) must not reach the game as well
+            if (!menu) std::memset(g_keys, 0, sizeof g_keys);
+            menu_was = menu;
+        }
+        const Uint64 tf0 = SDL_GetTicksNS();
+#ifdef FH_HAVE_GPU
+        SDL_GPUCommandBuffer* gcb = gh.on() ? SDL_AcquireGPUCommandBuffer(gh.dev) : nullptr;
+#endif
+        const int due = menu ? 0 : frames_due();
+        for (int k = 0; k < due && running; k++) {
+            const uint16_t padw = read_pad_port(pads, st, 0);
+            saturn_set_pad(sat, 0, padw);
+            if (pads.size() >= 2) saturn_set_pad(sat, 1, read_pad_port(pads, st, 1));
+            if (pad_log) std::fprintf(pad_log, "%lld %04x\n", (long long)sat->frame_count, padw);
+            saturn_run_frame(sat);
+            treader.update(sat->wram_hi, tel);
+            {
+                const int64_t sec_off = (sat->cdb.fad >= sat->cdb.playing_start_fad)
+                                            ? (int64_t)(sat->cdb.fad - sat->cdb.playing_start_fad) : 0;
+                const int64_t ms = sec_off * 1000 / 150;
+                subs.update(sat->cdb.playing_file, ms, st.text_lang, st.subtitles);
+            }
+            emu_frames++;
+            push_audio();
+#ifdef FH_HAVE_GPU
+            if (gcb) {
+                vlog_sync(sat);
+                gh.video.render(gcb, gh.log);
+                vlog_clear(gh.log);
+            } else
+#endif
+            {
+                fr.set_picture(sat->vdp2.frame, sat->vdp2.frame_w, sat->vdp2.frame_h);
+                if (tex_pack.enabled || !tex_pack.dump_dir.empty()) {
+                    const uint64_t h = TexPack::hash_rgba(fr.px.data(), fr.gw, fr.gh);
+                    tex_pack.maybe_dump(h, fr.px.data(), fr.gw, fr.gh);
+                    if (const TexEntry* rep = tex_pack.lookup(h)) {
+                        fr.gw = rep->w; fr.gh = rep->h;
+                        fr.px = rep->rgba;
+                    }
+                }
+            }
+            if (sat->quit) running = false;
+            if (max_frames >= 0 && emu_frames >= max_frames) running = false;
+        }
+
+        int ow = 0, oh = 0;
+        SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+        const float t = (float)((double)(SDL_GetTicksNS() - t_start) / 1e9);
+        SDL_Texture* gpu_pic = nullptr;
+#ifdef FH_HAVE_GPU
+        if (gcb) {
+            gpu_pic = gh.picture(ren, gcb, st, fr.game_rect(ow, oh, st));
+            SDL_SubmitGPUCommandBuffer(gcb);
+        }
+#endif
+        fr.draw(ren, ow, oh, st, tel, t, gpu_pic, gpu_pic && st.scanlines > 0, &subs);
+        if (menu) menu_ui.render(ren, ow, oh, st, FH_VERSION);
+        if (!osd.empty() && SDL_GetTicksNS() < osd_until) {
+            const float y = (float)oh - 24.0f;
+            SDL_SetRenderDrawColor(ren, 0, 0, 0, 200);
+            const SDL_FRect bg{8.0f, y - 6.0f, 8.0f * (float)osd.size() + 16.0f, 20.0f};
+            SDL_RenderFillRect(ren, &bg);
+            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            SDL_RenderDebugText(ren, 16.0f, y, osd.c_str());
+        }
+        if (st.show_fps) {
+            SDL_SetRenderDrawColor(ren, 255, 255, 0, 255);
+            SDL_RenderDebugTextFormat(ren, 8, 8, "%.1f fps  %s", fps, SDL_GetRendererName(ren));
+        }
+        if (max_frames >= 0 && emu_frames >= max_frames && shot) {
+            // Drawn again off screen at 1920x1080, so the picture does not depend on the size
+            // the desktop gave the window (tiling window managers resize it).
+            SDL_Texture* tt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, 1920, 1080);
+            if (tt && SDL_SetRenderTarget(ren, tt)) {
+                fr.draw(ren, 1920, 1080, st, tel, t, gpu_pic, gpu_pic && st.scanlines > 0);
+                if (SDL_Surface* sf = SDL_RenderReadPixels(ren, nullptr)) { SDL_SaveBMP(sf, shot); SDL_DestroySurface(sf); }
+                SDL_SetRenderTarget(ren, nullptr);
+            } else if (SDL_Surface* sf = SDL_RenderReadPixels(ren, nullptr)) { SDL_SaveBMP(sf, shot); SDL_DestroySurface(sf); }
+            if (tt) SDL_DestroyTexture(tt);
+        }
+        bool rec_now = rec_dir && presented % rec_every == 0;
+        if (rec_dir && rec_fps > 0)    // one picture per 1/FPS s of wall-clock time (real-time GIFs)
+            rec_now = (double)(SDL_GetTicksNS() - loop_t0) / 1e9 * rec_fps >= (double)rec_n;
+        if (rec_now) {
+            // the whole window as the player sees it (bezel, menu, notices), drawn off screen at a fixed size
+            SDL_Texture* tt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, rec_w, rec_h);
+            if (tt && SDL_SetRenderTarget(ren, tt)) {
+                fr.draw(ren, rec_w, rec_h, st, tel, t, gpu_pic, gpu_pic && st.scanlines > 0);
+                if (menu) menu_ui.render(ren, rec_w, rec_h, st, FH_VERSION);
+                if (!osd.empty() && SDL_GetTicksNS() < osd_until) {
+                    const float y = (float)rec_h - 24.0f;
+                    SDL_SetRenderDrawColor(ren, 0, 0, 0, 200);
+                    const SDL_FRect bg{8.0f, y - 6.0f, 8.0f * (float)osd.size() + 16.0f, 20.0f};
+                    SDL_RenderFillRect(ren, &bg);
+                    SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+                    SDL_RenderDebugText(ren, 16.0f, y, osd.c_str());
+                }
+                if (SDL_Surface* sf = SDL_RenderReadPixels(ren, nullptr)) {
+                    char path[1024];
+                    std::snprintf(path, sizeof path, "%s/%06ld.bmp", rec_dir, rec_fps > 0 ? rec_n : presented / rec_every);
+                    rec_n++;
+                    SDL_SaveBMP(sf, path);
+                    SDL_DestroySurface(sf);
+                }
+                SDL_SetRenderTarget(ren, nullptr);
+            }
+            if (tt) SDL_DestroyTexture(tt);
+        }
+        SDL_RenderPresent(ren);
+        presented++;
+        if (benchmark && ++frame_no > 60) { bench_ms += (double)(SDL_GetTicksNS() - tf0) / 1e6; bench_n++; }
+
+        fps_frames++;
+        const Uint64 now = SDL_GetTicksNS();
+        if (now - fps_t0 >= 1000000000ull) { fps = fps_frames * 1e9 / (double)(now - fps_t0); fps_frames = 0; fps_t0 = now; }
+    }
+    if (benchmark && bench_n)
+        std::fprintf(stderr, "benchmark: %ld frames, %.2f ms per frame (%.0f fps) at %dx\n", bench_n, bench_ms / (double)bench_n,
+                     1000.0 * (double)bench_n / bench_ms, st.render_scale);
+    if (av_stats) {
+        const double secs = (double)(SDL_GetTicksNS() - t_start) / 1e9;
+        std::fprintf(stderr, "av: %.1f s, %ld machine frames (%.2f per s), %ld shown (%.1f per s); audio %s: "
+                     "queue %.0f-%.0f ms, %ld underruns, %ld dropped frames\n", secs, emu_frames, emu_frames / secs,
+                     presented, presented / secs, audio ? "on" : "off", av_qmax ? av_qmin / 176.4 : 0.0, av_qmax / 176.4,
+                     av_underruns, av_drops);
+    }
+    if (pad_log) std::fclose(pad_log);
+    if (max_frames < 0) st.save("settings.ini");      // headless test runs leave the settings alone
+#ifdef FH_HAVE_GPU
+    gh.release();
+#endif
+    if (audio) SDL_DestroyAudioStream(audio);
+    for (SDL_Gamepad* g : pads) SDL_CloseGamepad(g);
+    fr.release();
+    SDL_DestroyRenderer(ren);
+#ifndef RG_SDL2
+    if (gpu_dev) SDL_DestroyGPUDevice((SDL_GPUDevice*)gpu_dev);
+#endif
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    native_detach(sat);
+    saturn_destroy(sat);
+    if (has_alt_disc) disc_close(&alt_disc_obj);
+    disc_close(&disc);
+    return 0;
+}

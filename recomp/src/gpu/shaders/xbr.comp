@@ -1,0 +1,66 @@
+#version 450
+// FireHearth recomp: xBR pixel-art upscaler (level 2 rules, any output scale).
+//
+// For every output pixel, the source pixel E under it and its 5x5 neighbourhood decide,
+// corner by corner, whether an edge crosses that corner of E (comparing colour distances
+// along and across the candidate edge); if so the corner is filled with the closer of the
+// two neighbours along the edge, on a 45 degree line or, where the rules find a shallower
+// or steeper edge, a 2:1 line. The lines are anti-aliased over one output pixel.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D SRC;
+layout(set = 1, binding = 0, rgba8) uniform writeonly image2D DST;
+layout(std140, set = 2, binding = 0) uniform P { int sw, sh, dw, dh; };
+
+vec3 px(ivec2 p) { return imageLoad(SRC, clamp(p, ivec2(0), ivec2(sw - 1, sh - 1))).rgb; }
+float d(vec3 a, vec3 b) {               // perceptual distance (YCbCr weights)
+    vec3 c = a - b;
+    float y = dot(c, vec3(0.299, 0.587, 0.114));
+    float cb = dot(c, vec3(-0.169, -0.331, 0.5)), cr = dot(c, vec3(0.5, -0.419, -0.081));
+    return 48.0 * abs(y) + 7.0 * abs(cb) + 6.0 * abs(cr);
+}
+bool eq(vec3 a, vec3 b) { return d(a, b) < 0.06; }
+
+// One corner of E, in a frame rotated so that the corner is bottom-right: neighbours
+// named as in the classic xBR diagram, uv the position inside E (0..1, toward the corner).
+vec4 corner(vec3 E, vec3 B, vec3 C, vec3 D, vec3 F, vec3 G, vec3 H, vec3 I,
+            vec3 F4, vec3 I4, vec3 H5, vec3 I5, vec2 uv, float aa) {
+    float e = d(E, C) + d(E, G) + d(I, F4) + d(I, H5) + 4.0 * d(H, F);
+    float i = d(H, D) + d(H, I5) + d(F, I4) + d(F, B) + 4.0 * d(E, I);
+    bool edge = e < i && !eq(E, F) && !eq(E, H) &&
+                ((!eq(F, B) && !eq(H, D)) || (eq(E, I) && !eq(F, I4) && !eq(H, I5)) || eq(E, G) || eq(E, C));
+    if (!edge) return vec4(E, 0.0);
+    float w = smoothstep(1.5 - aa, 1.5 + aa, uv.x + uv.y);                         // 45 degrees
+    if (2.0 * d(F, G) <= d(H, C) && !eq(E, G) && !eq(D, G))
+        w = max(w, smoothstep(1.0 - aa, 1.0 + aa, uv.y + 0.5 * uv.x));               // shallow
+    if (2.0 * d(H, C) <= d(F, G) && !eq(E, C) && !eq(B, C))
+        w = max(w, smoothstep(1.0 - aa, 1.0 + aa, uv.x + 0.5 * uv.y));               // steep
+    return vec4(d(E, F) <= d(E, H) ? F : H, w);
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= dw || o.y >= dh) return;
+    vec2 s = vec2(float(dw) / float(sw), float(dh) / float(sh));
+    vec2 p = (vec2(o) + 0.5) / s;
+    ivec2 e = ivec2(floor(p));
+    vec2 fp = p - vec2(e);
+    float aa = 0.5 / min(s.x, s.y) + 0.02;
+    // 5x5 neighbourhood minus its corners: n(dx, dy)
+    vec3 n[25];
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) n[(y + 2) * 5 + x + 2] = px(e + ivec2(x, y));
+#define N(i_, j_) n[((j_) + 2) * 5 + (i_) + 2]
+    vec3 res = N(0, 0);
+    // bottom-right, bottom-left, top-left, top-right: rotate the neighbourhood with the corner
+    for (int r = 0; r < 4; r++) {
+        // rotation by r * 90 degrees: (x, y) -> local
+        ivec2 ax = r == 0 ? ivec2(1, 0) : r == 1 ? ivec2(0, 1) : r == 2 ? ivec2(-1, 0) : ivec2(0, -1);
+        ivec2 ay = ivec2(-ax.y, ax.x);
+        vec2 uv = r == 0 ? fp : r == 1 ? vec2(fp.y, 1.0 - fp.x) : r == 2 ? 1.0 - fp : vec2(1.0 - fp.y, fp.x);
+#define R(i_, j_) N((i_) * ax.x + (j_) * ay.x, (i_) * ax.y + (j_) * ay.y)
+        vec4 c = corner(R(0, 0), R(0, -1), R(1, -1), R(-1, 0), R(1, 0), R(-1, 1), R(0, 1), R(1, 1),
+                        R(2, 0), R(2, 1), R(0, 2), R(1, 2), uv, aa);
+        res = mix(res, c.rgb, c.a);
+    }
+    imageStore(DST, o, vec4(res, 1.0));
+}

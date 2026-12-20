@@ -1,0 +1,26 @@
+{
+    "version": 3,
+    "name": "firehearth.zip",
+    "items": [
+        "FireHearth.sh",
+        "firehearth/"
+    ],
+    "items_opt": [],
+    "attr": {
+        "title": "Magic Knight Rayearth (FireHearth)",
+        "porter": ["DanimanX"],
+        "desc": "Magic Knight Rayearth (Sega Saturn, USA) recompiled to run on Linux handhelds, with save states and rebinding. Bring your own disc: put the .cue/.bin in ports/firehearth/disc/.",
+        "desc_md": null,
+        "inst": "Put your own Magic Knight Rayearth (USA) disc image (.cue + .bin) in ports/firehearth/disc/. A Saturn BIOS is optional (ports/firehearth/bios/saturn_bios.bin).",
+        "inst_md": null,
+        "genres": ["rpg", "action"],
+        "image": {},
+        "rtr": false,
+        "exp": false,
+        "runtime": [],
+        "reqs": [],
+        "arch": ["aarch64"],
+        "store": [],
+        "availability": "full"
+    }
+}

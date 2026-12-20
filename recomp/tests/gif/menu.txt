@@ -1,0 +1,15 @@
+# The in-app menu over the game (times in 1/60 s, --events-hz 60).
+40 keydown Up
+80 keyup Up
+100 key Escape
+150 key E
+200 key E
+240 key Down
+270 key Down
+380 key E
+430 key Down
+460 key Down
+490 key E
+540 key Escape
+560 keydown Right
+600 keyup Right

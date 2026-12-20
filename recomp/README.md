@@ -1,0 +1,77 @@
+# ProjectGauntlet recomp — Thunder Force V (Sega Saturn) for PC
+
+Native PC static recompilation of **Thunder Force V** (Sega Saturn, Japan `T-1811G`),
+built on the ProjectGauntlet decompilation in this repository.
+
+> **Bring your own disc.** Nothing from the game is included. You need your own
+> original disc dumped to `.cue/.bin` (or `.iso`). Target release: Japan `T-1811G`
+> (`0KERNEL.BIN`, crc32 `381d7ece`).
+
+<p align="center"><img src="../assets/recomp_demo.gif" alt="Thunder Force V running natively with the live RVR-01 Gauntlet bezel" width="720" /></p>
+
+## Features & Enhancements
+
+- **Host & Display**: SDL3 desktop window (SDL2 handheld option via `-DFH_SDL2=ON`),
+  in-game configuration menu (`Esc`/`Tab`), 4:3 Original / Integer / Full Screen / 16:9
+  Widescreen aspect modes, FPS overlay, 2-gamepad support, and automatic disc identification.
+- **Functional 16:9 Cockpit Bezel (`gauntlet_16x9`)**: illustrated RVR-01 Gauntlet side panels
+  with live RAM telemetry (`src/host/telemetry.h`):
+  - **Shield / Ship Core** (top-left): color and orbital pips follow player lives (`0x060C57DC`), pulsing red on critical warning.
+  - **5 Weapon Array Sockets** (mid-left): Twin Shot, Back Shot, Wave, Free Range, Hunter LEDs with active weapon halo and switch flare (`0x060C57DE`).
+  - **3 CRAW Satellite Sockets** (bottom-left): illuminate with cyan plasma rings as CRAW pods are active (`0x060BCF1E`).
+  - **Over Weapon Plasma Reactor** (top-right): surges with golden-white plasma rings during Over Weapon / combat energy spikes (`0x060C57E0`, `0x0608BE1C`).
+  - **Vertical Telemetry Bar Bay** (mid-right): dual 12-segment LED bars for Ship Speed (`0x060C57E8`, 25%–100%) and Reactor Energy.
+  - **Boss / Threat Warning Beacon** (bottom-right): crimson hazard strobe on hit or critical status.
+- **Saturn Machine**: dual Hitachi SH-2 (Master + Slave SH-2 with full HLE boot and `MINIT`/`SINIT`
+  synchronization), SCU + DSP, SMPC, CD block HLE (with Fast CD Loading toggle), VDP1/VDP2
+  software reference renderer (including 704×240 hi-res titles and 352×224 gameplay), SCSP +
+  Musashi 68000 sound driver, and 28-track CD-DA playback — no BIOS required (real BIOS optional).
+- **Native Recompiled Code**: `tools/sh2recomp.py` statically recompiles `0KERNEL.BIN` plus
+  overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`, `S00.BIN`, `S01.BIN`) to C at
+  build time for both SH-2 CPUs.
+- **GPU Compute Video (SDL_GPU / Vulkan SPIR-V & optional Metal MSL)**: VDP1 and VDP2 redrawn at
+  **1×–8×** internal resolution on compute shaders, optional **xBR**, **HD texture packs**
+  (`textures/<hash>.png`, `--dump-textures DIR`), **CRT** shader, and **FMV smoothing**;
+  falls back automatically to software rendering (`--software-video`).
+- **Audio Remaster DSP**: optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter,
+  bass-safe stereo widening, light plate reverb, soft limiter) with 20 ms crossfade, plus
+  `music/trackNN.flac|ogg|wav` CD-DA soundtrack replacement.
+- **Save States & Rebinding**: 10 save state slots (`F2`/`F4`, `F6`/`F7`) stored in
+  `states/gauntlet-{bios|hle}-N.pgs`, and full keyboard + gamepad rebinding in the `INPUT` tab.
+
+## Building
+
+```bash
+cmake -S recomp -B recomp/build -G Ninja \
+  -DFH_DISC="/path/to/Thunder Force V (Japan).cue"
+cmake --build recomp/build -j4
+```
+
+`FH_DISC` statically recompiles the boot kernel and game overlays to C from your disc;
+without it the app falls back to the SH-2 interpreter.
+
+## Running
+
+```bash
+recomp/build/projectgauntlet "/path/to/Thunder Force V (Japan).cue"
+recomp/build/projectgauntlet --check disc.cue
+recomp/build/projectgauntlet --bezel-preview out.bmp --lives 3 --weapon 2 --speed 3 --craw 3 --overweapon 0.95
+recomp/build/projectgauntlet disc.cue --interpret
+recomp/build/projectgauntlet disc.cue --software-video
+recomp/build/fhrun disc.cue --frames 2800 --verify
+```
+
+## Default Controls
+
+| Key / Button | Saturn Pad / Action |
+|---|---|
+| Arrows, D-pad, Left Stick | D-pad |
+| Enter, Start | Start |
+| Z / X / C, South / East / R1 | A / B / C |
+| A / S / D, West / North / L1 | X / Y / Z |
+| Q / W, L2 / R2 | L / R |
+| Esc / Tab, Select+Start, Guide | In-game menu |
+| Q / E, L1 / R1 | Menu tabs |
+| F11 | Fullscreen |
+| F2 / F4 | Save / Load state (current slot) |
+| F6 / F7 | Previous / Next state slot (0–9) |

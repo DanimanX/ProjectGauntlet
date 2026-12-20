@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Wrapper: run the original Saturn cc1 (cygnus-2.7-96q3 SOA-960904).
+#
+# Selection order:
+#   1. cc1-native-<host arch>  — built from source on this machine
+#      (tools/cc1/build_native.sh), fastest;
+#   2. cc1-native64 under qemu-user — the upstream x86-64 binary,
+#      emulated on non-x86 hosts (tools/cc1/setup.sh).
+#
+# cc1 takes preprocessed C on stdin (or a file) and writes assembly, exactly
+# like the 1996 binary did.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+
+host_arch="$(uname -m)"
+native="$HERE/cc1-native-$host_arch"
+
+if [[ -x "$native" ]]; then
+  exec "$native" "$@"
+fi
+
+CC1="$HERE/cc1-native64"
+[[ -x "$CC1" ]] || { echo "cc1 not installed: run tools/cc1/setup.sh" >&2; exit 2; }
+
+if [[ "$host_arch" == "x86_64" ]]; then
+  exec "$CC1" "$@"
+fi
+
+QEMU="$HERE/qemu-x86_64"
+[[ -x "$QEMU" ]] || { echo "qemu-x86_64 missing: run tools/cc1/setup.sh" >&2; exit 2; }
+export QEMU_LD_PREFIX="$ROOT/x86root"
+exec "$QEMU" "$CC1" "$@"

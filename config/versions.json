@@ -1,0 +1,24 @@
+{
+  "_comment": [
+    "Known disc versions of Thunder Force V (Sega Saturn).",
+    "Hashes are of the boot executable as extracted from the ISO (0KERNEL.BIN),",
+    "loaded at 0x06010000 as specified in IP.BIN (0xF0 = 0x06010000).",
+    "They identify a build; they do not contain game data."
+  ],
+  "versions": {
+    "japan": {
+      "label": "Japan (Technosoft, 1997)",
+      "product": "T-1811G",
+      "maker": "SEGA TP T-18",
+      "area_codes": "J",
+      "release_date": "19970606",
+      "version_field": "V1.002",
+      "iso_name": "0KERNEL.BIN",
+      "load_addr": "0x06010000",
+      "exec_size": 42003,
+      "exec_sha256": "28c991b6cc8ed976cf95c19f71abcfced8b55a3ba7741b04c25ac64a89950882",
+      "exec_crc32": "381d7ece",
+      "ip_sha256": "7f633d6956c2cc5cf5cd2525dcb8f8d2cb5dc55cd1362270c4c56cfb4053b66f"
+    }
+  }
+}

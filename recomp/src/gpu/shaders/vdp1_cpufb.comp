@@ -1,0 +1,15 @@
+#version 450
+// FireHearth recomp: words the CPU wrote into a VDP1 framebuffer (VE_CPUFB), each filling
+// its N x N block. Entries are pairs: word index (0..0x1FFFF), value.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Px { uint PX[]; };
+layout(std430, set = 1, binding = 0) buffer Fb { uint FB[]; };
+layout(std140, set = 2, binding = 0) uniform P { uint first, count, scale, pad; };
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= count) return;
+    uint i = PX[first + 2u * k], p = PX[first + 2u * k + 1u], n = scale;
+    uint x = (i % 512u) * n, y = (i / 512u) * n, pitch = 512u * n;
+    for (uint dy = 0u; dy < n; dy++)
+        for (uint dx = 0u; dx < n; dx++) FB[(y + dy) * pitch + x + dx] = p & 0xFFFFu;
+}

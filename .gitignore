@@ -1,0 +1,83 @@
+# ============================================================================
+# ProjectGauntlet — never commit copyrighted game data
+# ============================================================================
+baserom/*
+!baserom/README.md
+!baserom/.gitkeep
+
+# Disc images anywhere in the tree
+*.iso
+*.cue
+*.bin
+*.chd
+*.mds
+*.mdf
+*.nrg
+*.zip
+*.7z
+
+# Build artifacts
+build/*
+!build/.gitkeep
+*.o
+*.obj
+*.elf
+*.map
+*.prx
+
+# Ghidra databases contain ROM bytes — never commit
+ghidra_proj/
+*.gpr
+*.rep
+*.lock
+*.lock~
+
+# Python
+__pycache__/
+*.py[cod]
+tools/.venv/
+.venv/
+.pytest_cache/
+
+# Agent / editor / OS noise
+.codewhale/
+.codex/
+.claude/
+.agents/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local dumps, saves, and scratch
+work/
+backup.ram
+*.ram
+*.pgs
+*.fhs
+settings.ini
+asm/*.s
+asm/_bootstrap.s
+asm/pages/
+tests/__pycache__/
+
+# Local SH-2 cross toolchain (fetched by tools/sh-elf/setup.sh, ~100 MB)
+tools/sh-elf/bin/
+tools/sh-elf/libexec/
+tools/sh-elf/lib-gcc/
+tools/sh-elf/sysroot/
+
+# Ghidra decompiler dumps (derived from the game binary)
+work/decomp/
+
+# Original 1996 compiler: fetched or built locally (large binaries)
+tools/cc1/bin/cc1-native*
+tools/cc1/bin/qemu-*
+tools/cc1/x86root/
+
+# SHC binaries and its wine prefix
+tools/shc/bin/
+tools/.wine/
+tools/wine/wine64
+tools/wine/wine-preloader
+tools/box64/

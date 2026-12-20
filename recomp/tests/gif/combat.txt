@@ -1,0 +1,19 @@
+# Boss fight (stage 54 after its dialogue): dodge, swing, cast with each knight (1/60 s).
+10 keydown Left
+40 keyup Left
+45 keydown Z
+51 keyup Z
+70 keydown C
+76 keyup C
+130 keydown W
+136 keyup W
+150 keydown C
+156 keyup C
+210 keydown W
+216 keyup W
+230 keydown C
+236 keyup C
+280 keydown Right
+330 keyup Right
+340 keydown Z
+346 keyup Z

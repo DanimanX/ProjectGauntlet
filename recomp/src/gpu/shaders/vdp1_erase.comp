@@ -1,0 +1,13 @@
+#version 450
+// FireHearth recomp: VDP1 erase of a rectangle at scale N (v1_erase in vdp1_raster.c).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, set = 1, binding = 0) buffer Fb { uint FB[]; };
+layout(std140, set = 2, binding = 0) uniform P {
+    int x0, y0, x1, y1;     // already scaled: x1, y1 exclusive
+    uint value, scale, pad0, pad1;
+};
+void main() {
+    int x = x0 + int(gl_GlobalInvocationID.x), y = y0 + int(gl_GlobalInvocationID.y);
+    if (x >= x1 || y >= y1) return;
+    FB[uint(y) * (512u * scale) + uint(x)] = value;
+}

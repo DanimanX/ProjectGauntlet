@@ -1,0 +1,13 @@
+# Stage 67, the Rune-God battle: move and fire (1/60 s).
+5 keydown Z
+5 keydown Left
+60 keyup Left
+60 keydown Right
+150 keyup Right
+150 keyup Z
+160 keydown C
+166 keyup C
+180 keydown Z
+180 keydown Up
+230 keyup Up
+260 keyup Z

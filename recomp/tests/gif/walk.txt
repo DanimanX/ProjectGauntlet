@@ -1,0 +1,5 @@
+# A short walk for the Cephiro tour (times in 1/60 s, --events-hz 60).
+5 keydown Up
+60 keyup Up
+65 keydown Right
+100 keyup Right

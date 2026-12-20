@@ -1,0 +1,13 @@
+{
+  "custom_make": "make",
+  "build_target": "build/1ST_READ.elf",
+  "target_path": "baserom/1ST_READ.BIN",
+  "base_path": "build/1ST_READ.BIN",
+  "watch_patterns": [
+    "src/**/*.c",
+    "src/**/*.h",
+    "include/**/*.h",
+    "config/**/*"
+  ],
+  "units": []
+}

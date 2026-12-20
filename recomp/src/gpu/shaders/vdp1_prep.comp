@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// FireHearth recomp: for every VDP1 job, the first pixel index not drawn because two end
+// codes were met (v1_job_stop in vdp1_raster.c). One thread per job.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Vram { uint VRAM[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Cmds { uint CMDS[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Jobs { uint JOBS[]; };
+layout(std430, set = 1, binding = 0) buffer Stops { uint STOPS[]; };
+layout(std140, set = 2, binding = 0) uniform P {
+    uint job_first, job_count, cmd_base, vram_base;
+};
+#define CMD_BASE cmd_base
+#define VRAM_BASE vram_base
+
+#include "vdp1_common.glsl"
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= job_count) return;
+    Job j = load_job(job_first + k);
+    Cmd c = load_cmd(j.cmd);
+    int adx = abs(j.x1 - j.x0), ady = abs(j.y1 - j.y0);
+    int n = max(adx, ady);
+    uint stop = uint(n + 1);
+    if ((j.uplus & 2u) != 0u) {                         // DDA walk: P pixels in drawing order
+        int P = n + 1 + min(adx, ady);
+        stop = uint(P);
+        if (c.textured != 0u && (c.cmd_mode & 0x80u) == 0u) {
+            int ends = 0;
+            for (int q = 0; q < P; q++) {
+                uint col;
+                texel(c, tdiv(q * j.unum, P), int(j.t), col, ends);
+                if (ends >= 2) { stop = uint(q); break; }
+            }
+        }
+    } else if (c.textured != 0u && (c.cmd_mode & 0x80u) == 0u) {
+        int ends = 0;
+        for (int i = 0; i <= n; i++) {
+            uint col;
+            texel(c, job_u(j, i, n), int(j.t), col, ends);
+            if (ends >= 2) { stop = uint(i); break; }
+        }
+    }
+    STOPS[job_first + k] = stop;
+}
