@@ -215,7 +215,10 @@ void vdp1_reg_write(saturn_t *s, uint32_t off, uint16_t val)
 {
     vdp1_t *v = &s->vdp1;
     switch (off & 0x1E) {
-    case 0x00: v->tvmr = val; break;
+    case 0x00:
+        if ((val & 8) && !(v->tvmr & 8) && s->vdp2.vblank) erase_fb(s, v->draw_fb);
+        v->tvmr = val;
+        break;
     case 0x02:
         v->fbcr = val;
         if ((val & 3) == 3) v->fb_change_pending = 1;

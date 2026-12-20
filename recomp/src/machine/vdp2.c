@@ -430,18 +430,23 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
     if (!(REG(r, 0x20) & 0x10)) return;
     int prio = REG(r, 0xFC) & 7;
     if (!prio) return;
-    /* rotation parameter table A (KAst etc. ignored unless coefficient tables are off) */
+    /* Sega Saturn VDP2 rotation parameter table A:
+     *   Xst/Yst/Zst, dXst/dYst, dX/dY, Mx/My, KAst/dKAst/dKAx are signed 13.16 (or 11.16)
+     *   fixed-point (1.0 == 0x10000); A..F and kx/ky are signed 6.16 fixed-point.
+     *   Px/Py/Pz and Cx/Cy/Cz are signed 14-bit integers. */
     uint32_t rpta = (((uint32_t)REG(r, 0xBC) << 16 | REG(r, 0xBE)) & 0x7FFFE) * 2;
-    #define FX(a) ((int64_t)(int32_t)(vram32(v, rpta + (a)) << 6) >> 6)
-    int64_t Xst = FX(0x00), Yst = FX(0x04), Zst = FX(0x08);
-    int64_t dXst = FX(0x0C), dYst = FX(0x10), dX = FX(0x14), dY = FX(0x18);
-    int64_t A = FX(0x1C), B = FX(0x20), C = FX(0x24), D = FX(0x28), E = FX(0x2C), F = FX(0x30);
+    #define FX32(a) ((int64_t)(int32_t)vram32(v, rpta + (a)))
+    #define FXMAT(a) ((int64_t)(int32_t)(vram32(v, rpta + (a)) << 6) >> 6)
+    int64_t Xst = FX32(0x00), Yst = FX32(0x04), Zst = FX32(0x08);
+    int64_t dXst = FX32(0x0C), dYst = FX32(0x10), dX = FX32(0x14), dY = FX32(0x18);
+    int64_t A = FXMAT(0x1C), B = FXMAT(0x20), C = FXMAT(0x24), D = FXMAT(0x28), E = FXMAT(0x2C), F = FXMAT(0x30);
     int32_t Px = (int16_t)(vram16(v, rpta + 0x34) << 2) >> 2, Py = (int16_t)(vram16(v, rpta + 0x36) << 2) >> 2;
     int32_t Pz = (int16_t)(vram16(v, rpta + 0x38) << 2) >> 2;
     int32_t Cx = (int16_t)(vram16(v, rpta + 0x3C) << 2) >> 2, Cy = (int16_t)(vram16(v, rpta + 0x3E) << 2) >> 2;
     int32_t Cz = (int16_t)(vram16(v, rpta + 0x40) << 2) >> 2;
-    int64_t Mx = FX(0x44), My = FX(0x48), kx = FX(0x4C), ky = FX(0x50);
-    #undef FX
+    int64_t Mx = FX32(0x44), My = FX32(0x48), kx = FXMAT(0x4C), ky = FXMAT(0x50);
+    #undef FX32
+    #undef FXMAT
     /* rotation BG uses the NBG plane fetch with RBG's own configuration */
     nbg_cfg_t c;
     memset(&c, 0, sizeof c);
@@ -464,18 +469,50 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
         if (c.plsz == 1) num &= ~1u; else if (c.plsz == 3) num &= ~3u;
         c.map[i] = (num * page) & 0x7FFFF;
     }
-    /* the plane area of RBG0 is 4x4 planes; we wrap over the 2x2 NBG-style area */
-    int64_t xsp = (A * ((Xst + dXst * y) - (Px << 10)) + B * ((Yst + dYst * y) - (Py << 10)) + C * (Zst - (Pz << 10))) >> 16;
-    int64_t ysp = (D * ((Xst + dXst * y) - (Px << 10)) + E * ((Yst + dYst * y) - (Py << 10)) + F * (Zst - (Pz << 10))) >> 16;
+    int64_t xsp = (A * ((Xst + dXst * y) - ((int64_t)Px << 16)) + B * ((Yst + dYst * y) - ((int64_t)Py << 16)) + C * (Zst - ((int64_t)Pz << 16))) >> 16;
+    int64_t ysp = (D * ((Xst + dXst * y) - ((int64_t)Px << 16)) + E * ((Yst + dYst * y) - ((int64_t)Py << 16)) + F * (Zst - ((int64_t)Pz << 16))) >> 16;
     int64_t dxp = (A * dX + B * dY) >> 16, dyp = (D * dX + E * dY) >> 16;
-    int64_t xp = ((A * ((int64_t)(Px - Cx) << 10) + B * ((int64_t)(Py - Cy) << 10) + C * ((int64_t)(Pz - Cz) << 10)) >> 16) + ((int64_t)Cx << 10) + Mx;
-    int64_t yp = ((D * ((int64_t)(Px - Cx) << 10) + E * ((int64_t)(Py - Cy) << 10) + F * ((int64_t)(Pz - Cz) << 10)) >> 16) + ((int64_t)Cy << 10) + My;
+    int64_t xp = ((A * ((int64_t)(Px - Cx) << 16) + B * ((int64_t)(Py - Cy) << 16) + C * ((int64_t)(Pz - Cz) << 16)) >> 16) + ((int64_t)Cx << 16) + Mx;
+    int64_t yp = ((D * ((int64_t)(Px - Cx) << 16) + E * ((int64_t)(Py - Cy) << 16) + F * ((int64_t)(Pz - Cz) << 16)) >> 16) + ((int64_t)Cy << 16) + My;
     if (!kx) kx = 1 << 16;
     if (!ky) ky = 1 << 16;
+    /* Coefficient table (KTCTL bit 0 = enable for RBG0 parameter A, bit 1 = 1-word mode). */
+    const uint16_t ktctl = REG(r, 0xB4);
+    const int k_enable = (ktctl & 1) != 0;
+    const int k_word1 = (ktctl & 2) != 0;
+    const int k_mode = (ktctl >> 2) & 3;
+    const uint32_t k_base = (uint32_t)(REG(r, 0xB6) & 7) << 17;
+    int64_t ka = 0, dkast = 0, dkax = 0;
+    if (k_enable) {
+        ka = (int64_t)(int32_t)vram32(v, rpta + 0x54);
+        dkast = (int64_t)(int32_t)vram32(v, rpta + 0x58);
+        dkax = (int64_t)(int32_t)vram32(v, rpta + 0x5C);
+        ka += dkast * y;
+    }
     for (int x = 0; x < width; x++) {
-        int64_t X = ((kx * (xsp + dxp * x)) >> 16) + xp;
-        int64_t Y = ((ky * (ysp + dyp * x)) >> 16) + yp;
-        uint32_t px = (uint32_t)(X >> 10), py = (uint32_t)(Y >> 10);
+        int64_t cur_kx = kx, cur_ky = ky;
+        if (k_enable) {
+            const int32_t idx = (int32_t)(ka >> 16);
+            ka += dkax;
+            if (k_word1) {
+                uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                if (cw & 0x8000) continue;
+                int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
+                if (k_mode == 0) { cur_kx = cur_ky = kv; }
+                else if (k_mode == 1) cur_kx = kv;
+                else if (k_mode == 2) cur_ky = kv;
+            } else {
+                uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                if (cd & 0x80000000u) continue;
+                int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
+                if (k_mode == 0) { cur_kx = cur_ky = kv; }
+                else if (k_mode == 1) cur_kx = kv;
+                else if (k_mode == 2) cur_ky = kv;
+            }
+        }
+        int64_t X = ((cur_kx * (xsp + dxp * x)) >> 16) + xp;
+        int64_t Y = ((cur_ky * (ysp + dyp * x)) >> 16) + yp;
+        uint32_t px = (uint32_t)(X >> 16), py = (uint32_t)(Y >> 16);
         px_t p;
         memset(&p, 0, sizeof p);
         int ok = c.bitmap ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p);
