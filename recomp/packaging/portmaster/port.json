@@ -1,19 +1,19 @@
 {
     "version": 3,
-    "name": "firehearth.zip",
+    "name": "projectgauntlet.zip",
     "items": [
-        "FireHearth.sh",
-        "firehearth/"
+        "ProjectGauntlet.sh",
+        "projectgauntlet/"
     ],
     "items_opt": [],
     "attr": {
-        "title": "Magic Knight Rayearth (FireHearth)",
+        "title": "Thunder Force V (ProjectGauntlet)",
         "porter": ["DanimanX"],
-        "desc": "Magic Knight Rayearth (Sega Saturn, USA) recompiled to run on Linux handhelds, with save states and rebinding. Bring your own disc: put the .cue/.bin in ports/firehearth/disc/.",
+        "desc": "Thunder Force V (Sega Saturn, Japan T-1811G) recompiled to run on Linux handhelds, with save states, audio remaster, and rebinding. Bring your own disc: put the .cue/.bin in ports/projectgauntlet/disc/.",
         "desc_md": null,
-        "inst": "Put your own Magic Knight Rayearth (USA) disc image (.cue + .bin) in ports/firehearth/disc/. A Saturn BIOS is optional (ports/firehearth/bios/saturn_bios.bin).",
+        "inst": "Put your own Thunder Force V (Japan, T-1811G) disc image (.cue + .bin) in ports/projectgauntlet/disc/. A Saturn BIOS is optional (ports/projectgauntlet/bios/saturn_bios.bin).",
         "inst_md": null,
-        "genres": ["rpg", "action"],
+        "genres": ["arcade", "shooter"],
         "image": {},
         "rtr": false,
         "exp": false,

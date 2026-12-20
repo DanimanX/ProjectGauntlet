@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ProjectGauntletRecomp VERSION 0.1.0 LANGUAGES C CXX)
+project(ProjectGauntletRecomp VERSION 0.0.1 LANGUAGES C CXX)
 
 # Native PC recompilation of Thunder Force V (Sega Saturn, Japan T-1811G), built on the
 # ProjectGauntlet decompilation in ../src.

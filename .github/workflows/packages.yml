@@ -1,0 +1,105 @@
+# Packages of the ProjectGauntlet recomp: Linux AppImage, Windows zip, macOS app, PortMaster port.
+# None of them contains game data or code generated from the game: they run the game's code on
+# the SH-2 interpreter, from the user's own disc. A tag v* also publishes them as a release.
+name: packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslang-tools zip libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libdbus-1-dev libudev-dev libdecor-0-dev libdrm-dev libgbm-dev
+      - name: AppImage
+        run: recomp/packaging/linux/make_appimage.sh dist
+      - name: Smoke test
+        run: |
+          A=$(ls dist/*.AppImage)
+          APPIMAGE_EXTRACT_AND_RUN=1 "$A" --version
+          APPIMAGE_EXTRACT_AND_RUN=1 SDL_VIDEO_DRIVER=dummy "$A" --bezel-preview preview.bmp
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist/* }
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            zip mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-shaderc
+      - name: Keep Defender off the freshly linked exe
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - name: Zip
+        env: { FH_VERBOSE: 1 }
+        run: recomp/packaging/windows/make_zip.sh dist
+      - name: Smoke test
+        run: ./recomp/build-windows/pkg/ProjectGauntlet/ProjectGauntlet.exe --version
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: brew install ninja
+      - name: App
+        run: recomp/packaging/macos/make_app.sh dist
+      - name: Smoke test
+        run: |
+          recomp/build-macos/ProjectGauntlet.app/Contents/MacOS/projectgauntlet --version
+          lipo -archs recomp/build-macos/ProjectGauntlet.app/Contents/MacOS/projectgauntlet
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/* }
+
+  portmaster:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Port (Debian bullseye, glibc 2.31)
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w debian:bullseye bash -c '
+            set -e
+            printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian bullseye-updates main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
+            rm -f /etc/apt/sources.list.d/*
+            apt-get -o Acquire::Check-Valid-Until=false update
+            apt-get install -y build-essential ninja-build libsdl2-dev python3-pip zip file
+            pip3 install "cmake>=3.20,<4"
+            recomp/packaging/portmaster/make_port.sh dist
+            file recomp/build-portmaster/projectgauntlet
+            objdump -T recomp/build-portmaster/projectgauntlet | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1'
+      - uses: actions/upload-artifact@v4
+        with: { name: portmaster, path: dist/* }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos, portmaster]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
+            --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC and Linux handhelds, with the functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
