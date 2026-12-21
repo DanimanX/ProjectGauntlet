@@ -57,7 +57,7 @@ jobs:
         with: { name: windows, path: dist/* }
 
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
@@ -104,7 +104,7 @@ jobs:
         with: { name: switch, path: dist/* }
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.portmaster.result == 'success' && needs.switch.result == 'success'
     needs: [linux, windows, macos, portmaster, switch]
     runs-on: ubuntu-latest
     steps:
@@ -114,5 +114,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
-            --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), and Nintendo Switch (.nro with Turbo Switch Vulkan / Mesa 26.2.3 NVK), with adaptive audio resampling, SH-2/SCU DSP/SCSP optimizations, functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
+          ls -lh dist/
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
+              --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), and Nintendo Switch (.nro with Turbo Switch Vulkan / Mesa 26.2.3 NVK), with adaptive audio resampling, SH-2/SCU DSP/SCSP optimizations, functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
+          fi
