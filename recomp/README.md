@@ -7,21 +7,17 @@ built on the ProjectGauntlet decompilation in this repository.
 > original disc dumped to `.cue/.bin` (or `.iso`). Target release: Japan `T-1811G`
 > (`0KERNEL.BIN`, crc32 `381d7ece`).
 
-<p align="center"><img src="../assets/recomp_demo.gif" alt="Thunder Force V running natively with the live RVR-01 Gauntlet bezel" width="720" /></p>
+<p align="center"><img src="../assets/recomp_demo.gif" alt="Thunder Force V running natively with the live M2 ShotTriggers functional gadget bezel" width="720" /></p>
 
 ## Features & Enhancements
 
-- **Host & Display**: SDL3 desktop window (SDL2 handheld option via `-DFH_SDL2=ON`),
+- **Host & Display**: SDL3 desktop window (SDL2 handheld & Nintendo Switch options via `-DFH_SDL2=ON` + Turbo Switch Vulkan),
   in-game configuration menu (`Esc`/`Tab`), 4:3 Original / Integer / Full Screen / 16:9
   Widescreen aspect modes, FPS overlay, 2-gamepad support, and automatic disc identification.
-- **Functional 16:9 Cockpit Bezel (`gauntlet_16x9`)**: illustrated RVR-01 Gauntlet side panels
-  with live RAM telemetry (`src/host/telemetry.h`):
-  - **Shield / Ship Core** (top-left): color and orbital pips follow player lives (`0x060C57DC`), pulsing red on critical warning.
-  - **5 Weapon Array Sockets** (mid-left): Twin Shot, Back Shot, Wave, Free Range, Hunter LEDs with active weapon halo and switch flare (`0x060C57DE`).
-  - **3 CRAW Satellite Sockets** (bottom-left): illuminate with cyan plasma rings as CRAW pods are active (`0x060BCF1E`).
-  - **Over Weapon Plasma Reactor** (top-right): surges with golden-white plasma rings during Over Weapon / combat energy spikes (`0x060C57E0`, `0x0608BE1C`).
-  - **Vertical Telemetry Bar Bay** (mid-right): dual 12-segment LED bars for Ship Speed (`0x060C57E8`, 25%–100%) and Reactor Energy.
-  - **Boss / Threat Warning Beacon** (bottom-right): crimson hazard strobe on hit or critical status.
+- **Functional 16:9 M2 ShotTriggers Gadget Bezel (`gauntlet_16x9`)**: procedurally generated dark industrial chassis (`tools/gen_m2_bezel.py`)
+  with 10 live RAM & controller telemetry gadgets (`src/host/bezel.cpp`, `src/host/telemetry.h`):
+  - **Left Wing**: `MISSION` (`0x0608BE0C`/`18`/`24`: stage, codename, timer, `BOSS`/phase), `ARMAMENT` (`0x060C57E0`: 5 color-coded weapon cards), `THRUST` (`0x060BCF36`: 25%–100% engine LEDs), `CRAW UNIT` (`0x060BCF1E`/`0x060C57FC`: 3 pod cores), and `SHIP STOCK` (`0x060C57DC`: vector RVR-01 silhouettes + integrity bar).
+  - **Right Wing**: `SCORE / RATE` (`0x0608BE1C`/`20`: 9-digit live score, Hi-Score, `/S` rate + 32-bar sparkline), `OVER WEAPON` (`0x060C57DE` + surge: 16-segment reactor + `OVER DRIVE!`), `THREAT / BOSS` (animated hazard-striped `BOSS ALERT`/`CRITICAL!` banner), `INPUT MONITOR` (live 8-way arcade stick + Saturn 6-button + L/R/ST display), and `SYSTEM` status.
 - **Saturn Machine**: dual Hitachi SH-2 (Master + Slave SH-2 with full HLE boot and `MINIT`/`SINIT`
   synchronization), SCU + DSP, SMPC, CD block HLE (with Fast CD Loading toggle), VDP1/VDP2
   software reference renderer (including 704×240 hi-res titles and 352×224 gameplay), SCSP +
@@ -33,7 +29,7 @@ built on the ProjectGauntlet decompilation in this repository.
   **1×–8×** internal resolution on compute shaders, optional **xBR**, **HD texture packs**
   (`textures/<hash>.png`, `--dump-textures DIR`), **CRT** shader, and **FMV smoothing**;
   falls back automatically to software rendering (`--software-video`).
-- **Audio Remaster DSP**: optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter,
+- **Adaptive PI Audio & Remaster DSP**: smooth PI dynamic rate resampling + click-free underrun recovery ramps (`0` underruns), optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter,
   bass-safe stereo widening, light plate reverb, soft limiter) with 20 ms crossfade, plus
   `music/trackNN.flac|ogg|wav` CD-DA soundtrack replacement.
 - **Save States & Rebinding**: 10 save state slots (`F2`/`F4`, `F6`/`F7`) stored in
@@ -55,7 +51,7 @@ without it the app falls back to the SH-2 interpreter.
 ```bash
 recomp/build/projectgauntlet "/path/to/Thunder Force V (Japan).cue"
 recomp/build/projectgauntlet --check disc.cue
-recomp/build/projectgauntlet --bezel-preview out.bmp --lives 3 --weapon 2 --speed 3 --craw 3 --overweapon 0.95
+recomp/build/projectgauntlet --bezel-preview out.bmp --lives 4 --weapon 2 --speed 3 --craw 3 --overweapon 0.88 --boss --score 1285400 --stage 3 --pad 6A7F
 recomp/build/projectgauntlet disc.cue --interpret
 recomp/build/projectgauntlet disc.cue --software-video
 recomp/build/fhrun disc.cue --frames 2800 --verify

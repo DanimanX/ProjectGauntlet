@@ -166,8 +166,8 @@ void MenuUI::render(SDL_Renderer* ren, int ow, int oh, const Settings& st, const
         std::snprintf(lines[2], 72, "Cockpit Telemetry < %s >", st.bezel_hud ? "On" : "Off");
         std::snprintf(lines[3], 72, "CRT Scanlines     < %s >", kScan[st.scanlines]);
         static const char* const kHelp[4] = {
-            "RVR-01 Gauntlet cockpit bezel (hides on 4:3)", "Shield core, weapon LEDs, reactor, sparks",
-            "Live RAM telemetry (weapons, CRAW, speed, OW)", "CRT beam and mask (GPU) or scanlines"};
+            "M2 ShotTriggers gadget bezel (hides on 4:3)", "Live animations, Over Drive pulse, boss strobe",
+            "Live RAM gadgets (weapons, speed, score, pad)", "CRT beam and mask (GPU) or scanlines"};
         help = sel >= 0 ? kHelp[sel] : kTabHelp;
     } else if (tab == kInputTab) {
         for (int b = 0; b < SB_COUNT; b++) {

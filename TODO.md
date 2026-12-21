@@ -1,9 +1,15 @@
 # ProjectGauntlet — TODO & Goals
 
-## Active Goals (Next Milestone — v0.0.6)
+## Active Goals (Next Milestone — v0.0.7)
 - Test & benchmark the Nintendo Switch `.nro` (`Turbo Switch Vulkan` / Mesa 26.2.3 NVK) on real Switch hardware (handheld 720p & docked 1080p) and explore direct Vulkan compute VDP1/VDP2 backend on Switch.
 - Profile Stage 2–7 bosses/sub-bosses end-to-end on RG34XX @ 1.704 GHz and TrimUI Smart Pro @ 2.0 GHz.
 - Expand gradual SHC 5.0r32 matching decompilation overrides in `recomp/src/machine/decomp_bridge.c`.
+
+## Completed in v0.0.6
+- [x] **Live M2 Telemetry Fixes & Updated README Showcase Assets** ([recomp/src/host/main.cpp](recomp/src/host/main.cpp), [recomp/src/host/telemetry.h](recomp/src/host/telemetry.h), [recomp/src/host/bezel.cpp](recomp/src/host/bezel.cpp), [recomp/src/host/menu.cpp](recomp/src/host/menu.cpp), [README.md](README.md)):
+  - Passed live `padw` to `TelemetryReader::update()` on the desktop SDL3 path so the M2 Input Monitor lights up on Linux, Windows, and macOS as well as SDL2 handhelds/Switch.
+  - Fixed active weapon (`0x060C57E0`) vs weapon level (`0x060C57DE`) WRAM mapping and switched `THRUST` readout to live ship speed velocity (`0x060BCF36`), verified live against `fhrun` button inputs.
+  - Regenerated `assets/recomp_demo.gif`, `assets/recomp_menu.gif`, and `assets/bezel_m2_showcase.png` from real Deep Purple boss combat and updated `README.md` + `recomp/README.md`.
 
 ## Completed in v0.0.5
 - [x] **M2 ShotTriggers-Style Functional 16:9 Gadget Bezel** ([recomp/tools/gen_m2_bezel.py](recomp/tools/gen_m2_bezel.py), [recomp/src/host/bezel.cpp](recomp/src/host/bezel.cpp), [recomp/src/host/telemetry.h](recomp/src/host/telemetry.h), [recomp/assets/bezel/gauntlet_16x9.jpg](recomp/assets/bezel/gauntlet_16x9.jpg)):

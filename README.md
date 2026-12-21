@@ -18,15 +18,15 @@
 ---
 
 <div align="center">
-  <img src="assets/recomp_demo.gif" alt="ProjectGauntlet recomp: RVR-01 Gauntlet in Stage 1 with the live functional cockpit bezel" width="720" />
+  <img src="assets/recomp_demo.gif" alt="ProjectGauntlet recomp: Stage 1 Deep Purple boss battle with the live M2 ShotTriggers-style functional gadget bezel" width="720" />
 
-  <sub>The native PC recomp (<a href="recomp/"><code>recomp/</code></a>) running Stage 1 ("No Blue") in real time: the RVR-01 Gauntlet cockpit bezel's Shield Core, 5 Weapon Module LEDs, 3 CRAW sockets, Over Weapon Reactor, vertical Speed/Power bars, and Threat Beacon react live to Saturn Work RAM.</sub>
+  <sub>The native recomp (<a href="recomp/"><code>recomp/</code></a>) running Stage 1 ("No Blue" — Deep Purple boss) in real time with the <strong>M2 ShotTriggers-style 16:9 functional gadget bezel</strong>: Mission/Stage, 5-Weapon Armament cards, Thrust LEDs, 3 CRAW pods, RVR-01 Ship Stock, 9-digit Score + Sparkline, Over Weapon reactor, Boss Alert hazard banner, and live 8-way Arcade Stick + Saturn 6-button Input Monitor react every frame to Saturn Work RAM and controller input.</sub>
 
   <br/><br/>
 
   <img src="assets/recomp_menu.gif" alt="ProjectGauntlet in-app configuration menu" width="540" />
 
-  <sub>In-app menu (VIDEO, AUDIO, BEZEL, INPUT, SYSTEM) over live Stage 1 gameplay.</sub>
+  <sub>In-app configuration menu (VIDEO, AUDIO, BEZEL, INPUT, SYSTEM) over live Stage 1 boss combat.</sub>
 </div>
 
 Static decompilation and native PC static recompilation workspace for **Thunder Force V**
@@ -88,32 +88,48 @@ Verifier: 15 byte-identical · 102 need review (DIFFERS) · 0 errors.
 |---|---|---|---|
 | `japan` | Technosoft, 1997 (`T-1811G`, `V1.002`) | `0KERNEL.BIN` (`crc32 381d7ece`, `28c991b6…`) | `0x06010000` |
 
-## Functional 16:9 Cockpit Bezel
+## Functional 16:9 M2 ShotTriggers-Style Gadget Bezel
 
-`recomp/assets/bezel/gauntlet_16x9.jpg` + `gauntlet_16x9.ini` frames the 4:3 Saturn
-display inside an illustrated **RVR-01 Gauntlet** cockpit HUD whose side panels are
-**fully functional** and driven by live Saturn Work RAM every frame (`recomp/src/host/telemetry.h`):
+<p align="center">
+  <img src="assets/bezel_m2_showcase.png" alt="ProjectGauntlet M2 ShotTriggers functional 16:9 gadget bezel during Deep Purple boss fight" width="820" />
+</p>
 
-| Panel Element | Live RAM Signal | Behavior |
-|---|---|---|
-| **Shield / Ship Core** (top-left) | `0x060C57DC` (Lives) | Glows electric cyan at 3+ lives, cobalt at 2, pulsing red critical warning at 1 life, with orbital life pips |
-| **5 Weapon Module Sockets** (mid-left) | `0x060C57DE` (Weapon) | Distinct LED colors for Twin Shot, Back Shot, Wave, Free Range, and Hunter; active weapon wears a glowing halo and flares on switch |
-| **3 CRAW Satellite Sockets** (bottom-left) | `0x060BCF1E` (CRAW) | Illuminate with orbiting cyan plasma rings matching active CRAW units |
-| **Over Weapon Reactor Core** (top-right) | `0x060C57E0` / `0x0608BE1C` | Amber-cyan reactor core that surges with expanding golden-white plasma rings during Over Weapon / high combat energy |
-| **Vertical Telemetry Bar Bay** (mid-right) | `0x060C57E8` (Speed) & Energy | Dual 12-segment glowing LED gauges displaying Ship Speed (25%–100%) and Reactor Power |
-| **Threat / Boss Beacon** (bottom-right) | Alert / Damage state | Calm amber standby during normal flight; intense crimson hazard strobe on hit or critical alert |
+`recomp/assets/bezel/gauntlet_16x9.jpg` + `gauntlet_16x9.ini` (procedurally generated
+at 2× supersampling by [`recomp/tools/gen_m2_bezel.py`](recomp/tools/gen_m2_bezel.py))
+frames the pure 4:3 Saturn viewport (`1440×1080` inside `1920×1080`) in a matte dark
+industrial chassis with **10 modular live gadgets** inspired by **M2 ShotTriggers**
+ports (`recomp/src/host/bezel.cpp`, `recomp/src/host/telemetry.h`):
+
+| Wing | Gadget | Live RAM / Input Signal | Behavior |
+|---|---|---|---|
+| **Left** | **MISSION** | `0x0608BE0C` / `0x0608BE18` / `0x0608BE24` | Displays `STAGE 01..07`, official TF5 codename (`NO BLUE` .. `FATHER`), `LIVE`/`IDLE` badge, mission clock `MM:SS`, `BOSS`/phase indicator, and stage progress rail |
+| **Left** | **ARMAMENT** | `0x060C57E0` (Active Weapon) | Stacked cards for all 5 weapons (`TWN`, `BCK`, `WAV`, `FRG`, `HNT`) showing color-coded `> EQUIPPED` / `> OVER WEAPON`, `STANDBY`, and `UNACQUIRED` states |
+| **Left** | **THRUST** | `0x060BCF36` (Ship Speed) | Live `25% / 50% / 75% / 100%` engine output with 4 tactile LED blocks (`MAX` lights gold) |
+| **Left** | **CRAW UNIT** | `0x060BCF1E` / `0x060C57FC` | Tracks `0/3`–`3/3` satellite pods (`U-01`..`U-03`), glowing emerald normally and gold during Over Weapon |
+| **Left** | **SHIP STOCK** | `0x060C57DC` (Lives) | Reserve counter (`xN`), 5 vector RVR-01 Gauntlet fighter silhouettes, and 10-segment `INTEGRITY` bar (`NOMINAL` / `CAUTION` / `CRITICAL!`) |
+| **Right** | **SCORE / RATE** | `0x0608BE1C` / `0x0608BE20` | 9-digit tabular live score, WRAM Hi-Score, real-time `SCORE RATE` (`/S`), and 32-bar rolling sparkline graph |
+| **Right** | **OVER WEAPON** | `0x060C57DE` + Combat Surge | `STANDBY` / `CHARGING` / `OVER DRIVE!` badge, percentage readout, 16-segment color-graded reactor bar, and `POWER CLASS` |
+| **Right** | **THREAT / BOSS** | `0x0608BE18` / Critical State | Animated yellow/black hazard-striped `BOSS ALERT` / `CRITICAL!` M2 warning banner + 12-segment `THREAT INDEX` meter |
+| **Right** | **INPUT MONITOR** | Live Saturn Pad Word | Signature M2 8-way arcade stick (moving ball-top knob + directional LEDs) + Sega Saturn 6-button (`X Y Z` / `A B C` + `L`, `R`, `ST`) real-time display |
+| **Right** | **SYSTEM** | Live Host State | `RAM FEED` lock status, `4:3 60HZ` video, `44.1K PI` adaptive audio, live `FRAME` counter, and activity strip |
+
+Automatically hides on 4:3 / 3:2 displays (`aspect < 1.48`) and scales cleanly from 720p handhelds (Nintendo Switch) to 1080p/4K desktop monitors.
 
 ## Native Recomp Enhancements (`recomp/`)
 
-All host improvements from FireHearth are included out of the box:
+All host improvements from FireHearth plus Thunder Force V-specific hardware & platform work are included out of the box:
 
-- **Native SH-2 Static Recompilation** (`sh2recomp.py`): recompiles `0KERNEL.BIN` and overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`, `S00.BIN`, `S01.BIN`) to C at build time for both Master and Slave SH-2 CPUs.
+- **Multi-Platform Builds (GitHub Releases)**:
+  - **Desktop**: Linux `AppImage`, Windows `x64`, and macOS Universal (`arm64 + x86_64`) with SDL3 + Vulkan/Metal GPU compute shaders.
+  - **PortMaster ARM64 Handhelds** (`RG_SDL2`, glibc 2.29+): locked **70+ FPS** in Stage 1 Sub-Boss (`71.6 FPS`) and Deep Purple (`76.8 FPS`) on Anbernic RG34XX (4× Cortex-A53 @ 1.704 GHz) via pre-decoded threaded SCU DSP, SCSP optimizations, and SH-2 spin-wait detection.
+  - **Nintendo Switch (`.nro`)**: powered by [`turbo-switch-vulkan`](https://github.com/kkozhelin/turbo-switch-vulkan) (Mesa 26.2.3 NVK static `libvulkan.a` + `VK_NN_vi_surface` hardware-scaled `vkCmdBlitImage` presenter) with automatic SDL2 fallback.
+- **Native SH-2 Static Recompilation** (`sh2recomp.py`): recompiles `0KERNEL.BIN` and overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`, `S00.BIN`, `S01.BIN`) to C at build time for both Master and Slave SH-2 CPUs (**0 divergent / 0 stale blocks** across 3.59M verified blocks).
 - **Full Saturn Hardware Fidelity for Thunder Force V**:
-  - **SCU DSP**: accurate `JMP` 1-instruction branch delay slot and `CT0..CT3` post-increment suppression on explicit D1 writes so 3D polygon models (RVR-01 Gauntlet and carrier ships) transform and render cleanly.
-  - **VDP1 & VDP2**: VBlank Erase (`VBE`) during manual-change VBlank, 704×240 hi-res titles and 352×224 gameplay, and 16.16 fixed-point `RBG0` with `KTCTL` coefficient tables (in both software and Vulkan GPU shaders).
+  - **SCU DSP**: pre-decoded computed-goto engine with accurate `JMP` 1-instruction branch delay slot and `CT0..CT3` post-increment suppression on explicit D1 writes so 3D polygon models (RVR-01 Gauntlet, carriers, and bosses) transform and render cleanly.
+  - **VDP1 & VDP2**: bit-exact integer DDA/Bresenham rasterizer, accurate VBlank Erase (`VBE`) on swap, 704×240 hi-res titles and 352×224 gameplay, and 16.16 fixed-point `RBG0` with `KTCTL` coefficient tables (in both software and Vulkan GPU shaders).
   - **Dual SH-2 HLE Boot**: built-in Slave SH-2 boot (`CMD_SSHON`, Slave VBR `0x06000400`) and `SINIT`/`MINIT` synchronization (no BIOS required; real Saturn BIOS optional).
 - **GPU Compute Video (SDL_GPU / Vulkan SPIR-V & optional Metal MSL)**: VDP1/VDP2 redrawn at **1×–8×** internal resolution, optional **xBR** upscaler, **HD texture packs** (`textures/<hash>.png`, `--dump-textures DIR`), **CRT** shader, and **FMV smoothing**; automatic software fallback (`--software-video`).
-- **Audio Remaster DSP Engine**: optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter, bass-safe stereo widening, light plate reverb, soft-clipping limiter) loudness-matched to Original SCSP with 20 ms crossfade, plus **CD-DA soundtrack replacement** (`music/trackNN.flac|ogg|wav`).
+- **Adaptive PI Audio & Remaster DSP**: smooth PI dynamic rate resampling + click-free fade-out/fade-in recovery (**0 underruns** even during unlocked FPS or non-60 Hz displays), optional SCSP mastering chain (DC block, 3-band EQ, exciter, bass-safe stereo widening, light plate reverb, soft-clipping limiter), plus **CD-DA soundtrack replacement** (`music/trackNN.flac|ogg|wav`).
 - **Modern UX**: 4:3 / Integer / Full Screen / 16:9 Widescreen aspect modes, Fast CD Loading toggle, 10 Save State slots (`F2`/`F4`, `F6`/`F7`), full keyboard + 2-gamepad input rebinding, FPS overlay, and in-app configuration menu (`Esc`/`Tab`).
 
 ## Architecture
@@ -183,6 +199,6 @@ identifiers, UI menus, tool output, and commit messages.
 > research. Do not commit disc images or extracted binaries: `baserom/` is
 > git-ignored by construction.
 >
-> `assets/banner.png` and `recomp/assets/bezel/gauntlet_16x9.jpg` are original
-> AI-generated illustrations created for this repository; they are not extracted
-> from the game and contain no game data.
+> `assets/banner.png` is an original illustration created for this repository, and
+> `recomp/assets/bezel/gauntlet_16x9.jpg` is procedurally rendered by
+> `recomp/tools/gen_m2_bezel.py`; neither is extracted from the game or contains game data.

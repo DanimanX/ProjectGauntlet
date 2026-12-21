@@ -835,8 +835,8 @@ void BezelRenderer::render_front(SDL_Renderer* ren, int out_w, int out_h, const 
         // Legend strip along bottom of Input Monitor
         ctx.fill(x0, y0 + 162, w, 34, 11, 16, 24, 225);
         ctx.box(x0, y0 + 162, w, 34, 32, 48, 68, 210);
-        ctx.text(x0 + 8, y0 + 168, 1.0f, "A:OVW  B:SHOT  C:SPD", 138, 174, 208);
-        ctx.text(x0 + 8, y0 + 182, 1.0f, "L/R:WEAPON  X/Z:SWAP", 102, 140, 174);
+        ctx.text(x0 + 8, y0 + 168, 1.0f, "B:SHOT  C:WEP  Y:SPD", 138, 174, 208);
+        ctx.text(x0 + 8, y0 + 182, 1.0f, "X:OVW  A:WEP-  L:HUD", 102, 140, 174);
     }
 
     // --------------------------------------------------------- R5: SYSTEM STATUS

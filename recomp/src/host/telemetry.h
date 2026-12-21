@@ -13,9 +13,9 @@
 //   0x0608BE20 (u32): Hi-score / extend threshold (default 6,000,000)
 //   0x0608BE24 (u32): Stage frame counter (60 Hz)
 //   0x060C57DC (u16): HUD lives ("LEFT"), 0xFFFF when not in gameplay
-//   0x060C57DE (u16): Active weapon index (0=Twin Shot, 1=Back Shot, 2=Wave, 3=Free Range, 4=Hunter)
-//   0x060C57E0 (u16): Active weapon level (0=Normal, 1+=Over Weapon / Powered)
-//   0x060C57E8 (u16): Ship speed setting (0=25%, 1=50%, 2=75%, 3=100%), 0xFFFE when inactive
+//   0x060C57DE (u16): Active weapon level (0=Normal, 1+=Over Weapon / Powered)
+//   0x060C57E0 (u16): Active weapon index (0=Twin Shot, 1=Back Shot, 2=Wave, 3=Free Range, 4=Hunter)
+//   0x060BCF36 (u16): Ship speed velocity step (~0x47=25%, 0x60=50%, 0x79=75%, 0x92=100%)
 //   0x060C57FC (u16): CRAW / Over Weapon pod mirror
 //   0x060BCF1E (u16): CRAW / power-up state
 struct GameTelemetry {
@@ -52,11 +52,11 @@ public:
     static constexpr uint32_t kHiScore     = 0x08BE20;
     static constexpr uint32_t kStageFrames = 0x08BE24;
     static constexpr uint32_t kHudLives    = 0x0C57DC;
-    static constexpr uint32_t kHudWeapon   = 0x0C57DE;
-    static constexpr uint32_t kHudWepLv    = 0x0C57E0;
-    static constexpr uint32_t kHudSpeed    = 0x0C57E8;
+    static constexpr uint32_t kHudWepLv    = 0x0C57DE;
+    static constexpr uint32_t kHudWeapon   = 0x0C57E0;
     static constexpr uint32_t kHudCraw     = 0x0C57FC;
     static constexpr uint32_t kCrawState   = 0x0BCF1E;
+    static constexpr uint32_t kShipSpeed   = 0x0BCF36;
 
     static uint16_t rd16(const uint8_t* p, uint32_t off) {
         return (uint16_t)((uint16_t)p[off] << 8 | p[off + 1]);
@@ -72,7 +72,7 @@ public:
         const uint16_t lives_raw = rd16(wram_hi, kHudLives);
         const uint16_t wep_raw   = rd16(wram_hi, kHudWeapon);
         const uint16_t lv_raw    = rd16(wram_hi, kHudWepLv);
-        const uint16_t spd_raw   = rd16(wram_hi, kHudSpeed);
+        const uint16_t spd_vel   = rd16(wram_hi, kShipSpeed);
         const uint32_t stage_raw = rd32(wram_hi, kStage);
         const uint32_t phase_raw = rd32(wram_hi, kStagePhase);
         const uint32_t score_raw = rd32(wram_hi, kScore);
@@ -81,14 +81,18 @@ public:
         const uint16_t craw_raw  = rd16(wram_hi, kCrawState);
         const uint16_t hcraw_raw = rd16(wram_hi, kHudCraw);
 
-        // Active gameplay check: HUD lives/weapon/speed are initialized (not 0xFFFF/0xFFFE).
-        const bool in_stage = (lives_raw <= 20) && (wep_raw <= 6) && (spd_raw <= 3) && (stage_raw >= 1 && stage_raw <= 10);
+        // Active gameplay check: HUD lives/weapon initialized (not 0xFFFF) and stage in 1..7.
+        const bool in_stage = (lives_raw <= 20) && (wep_raw <= 6) && (stage_raw >= 1 && stage_raw <= 10) && (sframes > 0);
         n.valid = in_stage;
         if (in_stage) {
             n.lives = (int)lives_raw;
             n.weapon = (int)(wep_raw <= 4 ? wep_raw : (wep_raw % 5));
             n.weapon_level = (int)(lv_raw <= 3 ? lv_raw : 0);
-            n.speed = (int)spd_raw;
+            if (spd_vel >= 0x86) n.speed = 3;
+            else if (spd_vel >= 0x6D) n.speed = 2;
+            else if (spd_vel >= 0x54) n.speed = 1;
+            else if (spd_vel > 0) n.speed = 0;
+            else n.speed = 1;
             n.stage = stage_raw;
             n.stage_phase = phase_raw;
             n.score = score_raw;

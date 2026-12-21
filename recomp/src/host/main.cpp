@@ -1188,7 +1188,7 @@ int main(int argc, char** argv) {
             saturn_run_frame(sat);
             t_emu_ns += SDL_GetTicksNS() - te0;
             sat->skip_video = 0;
-            treader.update(sat->wram_hi, tel);
+            treader.update(sat->wram_hi, tel, padw);
             {
                 const int64_t sec_off = (sat->cdb.fad >= sat->cdb.playing_start_fad)
                                             ? (int64_t)(sat->cdb.fad - sat->cdb.playing_start_fad) : 0;
