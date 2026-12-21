@@ -80,6 +80,10 @@ static void keep_cpu_host(sh2_t *dst, const sh2_t *live)
     dst->interp_probe = live->interp_probe;
     dst->interp_probe_ctx = live->interp_probe_ctx;
     dst->trace = live->trace;
+    dst->wram_hi = live->wram_hi;
+    dst->wram_lo = live->wram_lo;
+    dst->wram_hi_gen = live->wram_hi_gen;
+    dst->native_run = live->native_run;
 }
 
 int saturn_load_state(saturn_t *s, const char *path, char *err, int errlen)
@@ -137,6 +141,8 @@ int saturn_load_state(saturn_t *s, const char *path, char *err, int errlen)
     memcpy(s, n, sizeof *s);
     memcpy(s->wram_lo, lo, 0x100000);
     memcpy(s->wram_hi, hi, 0x100000);
+    for (int i = 0; i < 256; i++) s->wram_hi_gen[i]++;
+    s->vdp2.vram_dirty = ~0ULL;
     fh_m68k_state_set(m68k);
     free(n); free(lo); free(hi); free(m68k);
     /* the backup RAM is the one on disk now: the loaded copy is the one to keep */

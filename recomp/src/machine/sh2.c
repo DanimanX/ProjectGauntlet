@@ -289,12 +289,20 @@ void sh2_step(sh2_t *c)
 void sh2_run(sh2_t *c, int64_t until)
 {
     sh2_slice_until = until;
+    if (__builtin_expect(c->native_run != NULL && !c->sleeping, 1)) {
+        if (__builtin_expect((c->irl | c->dma_irq | (c->ftcsr & c->tier & 0x8Eu) | (c->tier & 0x0Cu)) == 0, 1)) {
+            if (c->native_run(c, until)) return;
+        }
+    }
     while (c->cycles < until) {
         if (c->sleeping) {
             if (!check_interrupts(c)) { c->cycles = until; return; }
             continue;
         }
-        if (check_interrupts(c)) continue;
+        if (__builtin_expect((c->irl | c->dma_irq | (c->ftcsr & c->tier & 0x8Eu) | (c->tier & 0x0Cu)) != 0, 0)) {
+            if (check_interrupts(c)) continue;
+        }
+        if (c->native_run && c->native_run(c, until)) return;
         if (c->native_hook && c->native_hook(c)) continue;
         exec_one(c);
     }

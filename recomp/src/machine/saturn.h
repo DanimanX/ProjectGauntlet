@@ -162,6 +162,8 @@ typedef struct {
     /* per-line copies of the registers some effects change mid-frame */
     uint16_t line_regs[256][0x90];
     uint8_t line_regs_valid[256];
+    uint64_t vram_dirty;        /* 64 x 8 KB dirty chunks for async snapshot */
+    int line_regs_used;         /* nonzero if VDP2 regs changed mid-frame */
 } vdp2_t;
 
 /* ----------------------------------------------------------------- SCSP */
@@ -211,6 +213,7 @@ struct saturn {
     sh2_t msh2;
     uint8_t *wram_lo;           /* 1 MB at 0x00200000 */
     uint8_t *wram_hi;           /* 1 MB at 0x06000000 */
+    uint32_t wram_hi_gen[256];  /* per-4KB-page write generation for native block cache */
     uint8_t bios[0x80000];      /* synthesised BIOS area: vectors and HLE traps only */
     scu_t scu;
     smpc_t smpc;
@@ -237,6 +240,7 @@ struct saturn {
     uint8_t *boot_image;
     uint32_t boot_addr, boot_size;
     int verbose;
+    int skip_video;             /* skip VDP2 software compose on catch-up frames */
     uint64_t unmapped_reads, unmapped_writes;
     struct video_log *vlog;     /* optional record of the frame's video work (video_log.h) */
     /* Host-side CD-DA replacement callback (returns 1 if 588 stereo frames were filled) */
@@ -301,6 +305,7 @@ void vdp2_reset(saturn_t *s);
 uint16_t vdp2_reg_read(saturn_t *s, uint32_t off);
 void vdp2_reg_write(saturn_t *s, uint32_t off, uint16_t v);
 void vdp2_render_frame(saturn_t *s);    /* composes the picture into vdp2.frame */
+void vdp2_sync(saturn_t *s);            /* waits for any async VDP2 render to finish */
 void vdp2_latch_line(saturn_t *s, int line);
 
 void scu_dsp_write(saturn_t *s, uint32_t off, uint32_t v);

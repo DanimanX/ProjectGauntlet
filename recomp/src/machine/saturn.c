@@ -26,7 +26,7 @@ static uint8_t *mem_ptr(saturn_t *s, uint32_t a, int write)
     case 0x5C:
         if (a < 0x05C80000u) return &s->vdp1.vram[a & 0x7FFFF];
         return &s->vdp1.fb[s->vdp1.draw_fb][a & 0x3FFFF];
-    case 0x5E: return &s->vdp2.vram[a & 0x7FFFF];
+    case 0x5E: if (write) s->vdp2.vram_dirty |= 1ULL << ((a >> 13) & 63u); return &s->vdp2.vram[a & 0x7FFFF];
     case 0x5F: if (a < 0x05F80000u) return &s->vdp2.cram[a & 0xFFF]; return NULL;
     default:
         if (a >= 0x06000000u) return &s->wram_hi[a & 0xFFFFF];
@@ -172,16 +172,22 @@ uint32_t sat_rd32(saturn_t *s, uint32_t a)
 }
 void sat_wr8(saturn_t *s, uint32_t a, uint8_t v)
 {
+    uint32_t pa = a & 0x07FFFFFFu;
+    if (pa >= 0x06000000u) { s->wram_hi[pa & 0xFFFFFu] = v; s->wram_hi_gen[(pa >> 12) & 0xFFu]++; return; }
     uint8_t *p = mem_ptr(s, a, 1);
     if (p) *p = v; else mmio_write(s, a, v, 1);
 }
 void sat_wr16(saturn_t *s, uint32_t a, uint16_t v)
 {
+    uint32_t pa = a & 0x07FFFFFFu;
+    if (pa >= 0x06000000u) { wbe16(&s->wram_hi[pa & 0xFFFFFu], v); s->wram_hi_gen[(pa >> 12) & 0xFFu]++; return; }
     uint8_t *p = mem_ptr(s, a, 1);
     if (p) wbe16(p, v); else mmio_write(s, a, v, 2);
 }
 void sat_wr32(saturn_t *s, uint32_t a, uint32_t v)
 {
+    uint32_t pa = a & 0x07FFFFFFu;
+    if (pa >= 0x06000000u) { wbe32(&s->wram_hi[pa & 0xFFFFFu], v); s->wram_hi_gen[(pa >> 12) & 0xFFu]++; return; }
     uint8_t *p = mem_ptr(s, a, 1);
     if (p) wbe32(p, v); else mmio_write(s, a, v, 4);
 }
@@ -207,18 +213,23 @@ static int b_irq_ack(void *c, sh2_t *cpu, int level) { (void)cpu; return scu_irq
 
 /* ------------------------------------------------------------- scheduler */
 
-static void run_master(saturn_t *s, int64_t cycles)
+static void run_master(saturn_t *s, int64_t cycles, int run_slave)
 {
     int64_t until = s->msh2.cycles + cycles;
     sh2_run(&s->msh2, until);
-    if (s->slave_on) sh2_run(&s->ssh2, s->ssh2.cycles + cycles);
+    if (run_slave && s->slave_on) sh2_run(&s->ssh2, s->ssh2.cycles + run_slave);
 }
 
 void saturn_run_frame(saturn_t *s)
 {
     const int lines = 263;
     const int64_t cpl = s->cycles_per_line;
-    const int64_t active = cpl * 4 / 5;
+#if defined(__aarch64__) || defined(__arm__)
+    const int64_t sh2_cpl = (cpl * 3) >> 4;
+#else
+    const int64_t sh2_cpl = cpl;
+#endif
+    const int64_t active = sh2_cpl * 4 / 5;
     for (int line = 0; line < lines; line++) {
         s->line = line;
         s->vdp2.line = line;
@@ -231,18 +242,19 @@ void saturn_run_frame(saturn_t *s)
             scu_dma_trigger(s, 1);
         }
         s->vdp2.hblank = 0;
-        run_master(s, active);
+        run_master(s, active, (int)sh2_cpl);
         /* a line's VDP2 registers are taken at the end of its active part, so writes the
          * CPU makes while it is scanned (VBlank-OUT handlers, for line 0) reach it */
         if (line < s->vdp2.disp_lines) vdp2_latch_line(s, line);
         s->vdp2.hblank = 1;
         scu_hblank_in(s);
-        run_master(s, cpl - active);
+        run_master(s, sh2_cpl - active, 0);
         smpc_line(s);
         cdb_line(s);
         scsp_run_line(s);
         if (line == s->vdp2.disp_lines - 1) {
-            vdp2_render_frame(s);
+            if (!s->skip_video) vdp2_render_frame(s);
+            else memset(s->vdp2.line_regs_valid, 0, sizeof s->vdp2.line_regs_valid);
             s->vdp2.vblank = 1;
             scu_raise(s, SCU_VBI);
             scu_dma_trigger(s, 0);
@@ -293,6 +305,9 @@ saturn_t *saturn_create_ex(disc_t *disc, const char *bram_path, const char *bios
     sh2_bus_t bus = { b_rd8, b_rd16, b_rd32, b_wr8, b_wr16, b_wr32, b_fetch, b_hle, b_irq_ack, s };
     sh2_init(&s->msh2, &bus, 0);
     sh2_init(&s->ssh2, &bus, 1);
+    for (int i = 0; i < 256; i++) s->wram_hi_gen[i] = 1;
+    s->msh2.wram_hi = s->wram_hi; s->msh2.wram_lo = s->wram_lo; s->msh2.wram_hi_gen = s->wram_hi_gen;
+    s->ssh2.wram_hi = s->wram_hi; s->ssh2.wram_lo = s->wram_lo; s->ssh2.wram_hi_gen = s->wram_hi_gen;
 
     scu_reset(s);
     smpc_reset(s);
@@ -343,6 +358,7 @@ saturn_t *saturn_create_ex(disc_t *disc, const char *bram_path, const char *bios
 void saturn_destroy(saturn_t *s)
 {
     if (!s) return;
+    vdp2_sync(s);
     if (s->bram.dirty) bram_save(s);
     free(s->boot_image);
     free(s->wram_lo);

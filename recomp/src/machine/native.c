@@ -7,6 +7,7 @@
 
 static saturn_t *g_sat;
 static const fh_native_block_t **g_table;   /* one slot per halfword of the program */
+static uint32_t *g_table_ver;               /* cached wram_hi_gen per block slot */
 static uint32_t g_base, g_size;
 static int g_mode;
 static native_stats_t g_stats;
@@ -15,7 +16,10 @@ static native_stats_t g_stats;
 typedef struct {
     const fh_native_overlay_t *o;
     const fh_native_block_t **table;
+    uint32_t *ver;
     uint8_t *image;
+    uint32_t probe_off[4];
+    uint32_t probe_val[4];
 } ovl_rt_t;
 static ovl_rt_t *g_ovl;
 static int g_novl, g_ovl_last;
@@ -74,6 +78,10 @@ static void normalise(sh2_t *c)
 {
     memset(&c->bus, 0, sizeof c->bus);
     c->native_hook = NULL;
+    c->wram_hi = NULL;
+    c->wram_lo = NULL;
+    c->wram_hi_gen = NULL;
+    c->slice_dirty = 0;
     c->last_pc = 0;
     c->trace = 0;
     c->name = NULL;
@@ -94,6 +102,9 @@ static void report_divergence(const fh_native_block_t *b, const sh2_t *nat, cons
 
 static void run_verified(sh2_t *c, const fh_native_block_t *b)
 {
+    uint8_t *saved_hi = c->wram_hi, *saved_lo = c->wram_lo;
+    uint32_t *saved_gen = c->wram_hi_gen;
+    c->wram_hi = NULL; c->wram_lo = NULL; c->wram_hi_gen = NULL;
     sh2_t snap = *c;
     g_bus = c->bus;
     journal_bus(c);
@@ -103,6 +114,7 @@ static void run_verified(sh2_t *c, const fh_native_block_t *b)
     b->fn(c);
     const int ran = sh2_native_ran;     /* the block may stop where the interpreter would */
     c->bus = g_bus;
+    c->wram_hi = saved_hi; c->wram_lo = saved_lo; c->wram_hi_gen = saved_gen;
     if (g_io || g_jn > JOURNAL_MAX) { g_stats.unverified_io++; return; }
 
     /* native result */
@@ -121,6 +133,7 @@ static void run_verified(sh2_t *c, const fh_native_block_t *b)
         exec(c, fetch(c, pc), pc, 0);
     }
     c->bus = g_bus;
+    c->wram_hi = saved_hi; c->wram_lo = saved_lo; c->wram_hi_gen = saved_gen;
 
     /* compare memory: every byte either run wrote */
     size_t diffs = 0;
@@ -152,6 +165,16 @@ static void run_verified(sh2_t *c, const fh_native_block_t *b)
 
 /* The block for pc in whichever overlay is loaded: the file whose first word (its id) is in
  * RAM at its load address, tried from the last one found. */
+static inline int overlay_matches(const saturn_t *s, const ovl_rt_t *r)
+{
+    for (int j = 0; j < 4; j++) {
+        uint32_t w;
+        memcpy(&w, &s->wram_hi[(r->o->addr + r->probe_off[j]) & 0xFFFFFu], 4);
+        if (w != r->probe_val[j]) return 0;
+    }
+    return 1;
+}
+
 static const fh_native_block_t *overlay_block(uint32_t pc)
 {
     for (int k = 0; k < g_novl; k++) {
@@ -159,38 +182,231 @@ static const fh_native_block_t *overlay_block(uint32_t pc)
         const ovl_rt_t *r = &g_ovl[i];
         const uint32_t off = pc - r->o->addr;
         if (off >= r->o->size) continue;
-        if (memcmp(&g_sat->wram_hi[r->o->addr & 0xFFFFF], r->image, 4)) continue;
+        if (!overlay_matches(g_sat, r)) continue;
         g_ovl_last = i;
-        const fh_native_block_t *b = r->table[off >> 1];
-        if (b && memcmp(&g_sat->wram_hi[pc & 0xFFFFF], r->image + off, b->len)) { g_stats.stale++; return NULL; }
+        const uint32_t idx = off >> 1;
+        const fh_native_block_t *b = r->table[idx];
+        if (!b) return NULL;
+        const uint32_t pg = (pc >> 12) & 0xFFu;
+        const uint32_t gen = g_sat->wram_hi_gen[pg];
+        if (r->ver[idx] != gen) {
+            if (memcmp(&g_sat->wram_hi[pc & 0xFFFFF], r->image + off, b->len)) { g_stats.stale++; return NULL; }
+            if (((pc + b->len - 1u) >> 12) == (pc >> 12)) r->ver[idx] = gen;
+        }
         return b;
     }
     return NULL;
 }
 
+typedef struct {
+    uint32_t pc;
+    uint32_t gen;
+    const fh_native_block_t *b;
+} bcache_ent_t;
+#define BCACHE_BITS 11
+#define BCACHE_SIZE (1u << BCACHE_BITS)
+#define BCACHE_MASK (BCACHE_SIZE - 1u)
+static bcache_ent_t g_bcache[BCACHE_SIZE];
+
+static inline int check_sgl_idle(sh2_t *c, uint32_t pc0, int64_t until)
+{
+    if (!c->wram_hi || (pc0 & 0x07F00000u) != 0x06000000u) return 0;
+    const uint8_t *p = &c->wram_hi[pc0 & 0xFFFFEu];
+    if (p[2] != 0x44 || p[3] != 0x10) return 0;
+    uint16_t op0 = (uint16_t)(p[0] << 8 | p[1]);
+    uint16_t op2 = (uint16_t)(p[4] << 8 | p[5]);
+    uint16_t op3 = (uint16_t)(p[6] << 8 | p[7]);
+    if (c->is_slave && op0 == 0x64B3u && op2 == 0x8FFDu && op3 == 0x7501u &&
+        c->r[13] == 0xFFFFFE11u && (c->ftcsr & (uint8_t)c->r[10]) == 0 &&
+        p[8] == 0x63 && p[9] == 0xD0 && p[14] == 0x89 && p[15] == 0xF7 &&
+        c->r[11] > 0 && c->r[11] <= 64) {
+        int64_t per_iter = (int64_t)c->r[11] * 3 + 6;
+        int64_t iters = (until - c->cycles) / per_iter + 1;
+        c->r[5] += (uint32_t)(iters * (int64_t)c->r[11]);
+        c->cycles = until;
+        return 1;
+    }
+    if (!c->is_slave && op0 == 0x64D3u && op2 == 0x8FFDu && op3 == 0x7601u &&
+        p[8] == 0xD3 && p[10] == 0x61 && p[11] == 0x30 && p[12] == 0x21 && p[13] == 0x18 &&
+        p[14] == 0x89 && p[15] == 0x08 &&
+        p[34] == 0xD3 && p[36] == 0x62 && p[37] == 0x30 && p[38] == 0x22 && p[39] == 0x28 &&
+        p[40] == 0x8B && p[41] == 0xEA &&
+        c->r[13] > 0 && c->r[13] <= 64) {
+        uint32_t lit1 = ((pc0 + 8u + 4u) & ~3u) + (uint32_t)p[9] * 4u;
+        uint32_t lit2 = ((pc0 + 34u + 4u) & ~3u) + (uint32_t)p[35] * 4u;
+        const uint8_t *lp1 = &c->wram_hi[lit1 & 0xFFFFCu];
+        const uint8_t *lp2 = &c->wram_hi[lit2 & 0xFFFFCu];
+        uint32_t a1 = (uint32_t)lp1[0] << 24 | lp1[1] << 16 | lp1[2] << 8 | lp1[3];
+        uint32_t a2 = (uint32_t)lp2[0] << 24 | lp2[1] << 16 | lp2[2] << 8 | lp2[3];
+        if ((a1 & 0x07F00000u) == 0x06000000u && (a2 & 0x07F00000u) == 0x06000000u &&
+            c->wram_hi[a1 & 0xFFFFFu] == 0 && c->wram_hi[a2 & 0xFFFFFu] != 0) {
+            int64_t per_iter = (int64_t)c->r[13] * 3 + 12;
+            int64_t iters = (until - c->cycles) / per_iter + 1;
+            c->r[6] += (uint32_t)(iters * (int64_t)c->r[13]);
+            c->cycles = until;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Tight native execution loop: stays in L1 block cache without returning to sh2_run per block. */
+static int native_run_slice(sh2_t *c, int64_t until)
+{
+    const uint32_t *const wgen = g_sat->wram_hi_gen;
+    uint64_t loc_blocks = 0, loc_insns = 0;
+    uint32_t prev_pc = 0xFFFFFFFFu;
+    while (c->cycles < until) {
+        const uint32_t pc = c->pc;
+        /* Fast-path SGL Z-sort empty bucket scan (mov.w @r14,r3; tst r3,r3; bt +13; ...;
+         * add #1,r11; add #8,r12; add #2,r13; cmp/hs r10,r11; bf/s -23; add #2,r14). */
+        if (__builtin_expect(pc == 0x060206A6u && c->wram_hi && (c->r[14] & 0x07F00000u) == 0x06000000u, 0)) {
+            const uint8_t *code = &c->wram_hi[0x206A6u];
+            if (code[0] == 0x63 && code[1] == 0xE1 && code[2] == 0x23 && code[3] == 0x38 &&
+                code[4] == 0x89 && code[5] == 0x0D && code[0x2A] == 0x8F && code[0x2B] == 0xE9) {
+                uint32_t r11 = c->r[11], r10 = c->r[10], r12 = c->r[12], r13 = c->r[13], r14 = c->r[14];
+                int64_t cyc = c->cycles;
+                while (r11 < r10 && cyc < until && (r14 & 0x07F00000u) == 0x06000000u) {
+                    const uint8_t *bp = &c->wram_hi[r14 & 0xFFFFEu];
+                    if (bp[0] | bp[1]) break;
+                    r11 += 1; r12 += 8; r13 += 2; r14 += 2;
+                    cyc += 9;
+                }
+                c->r[11] = r11; c->r[12] = r12; c->r[13] = r13; c->r[14] = r14;
+                c->cycles = cyc;
+                if (r11 >= r10) {
+                    c->r[3] = 0; c->sr |= 1u; c->pc = 0x060206D4u;
+                    continue;
+                }
+                if (cyc >= until) break;
+            }
+        }
+        if (__builtin_expect(pc <= prev_pc, 0)) {
+            if (check_sgl_idle(c, pc, until)) {
+                g_stats.blocks += loc_blocks;
+                g_stats.insns += loc_insns;
+                if (c->is_slave) g_stats.slave_insns += loc_insns;
+                return 1;
+            }
+        }
+        prev_pc = pc;
+        const uint32_t pg = (pc >> 12) & 0xFFu;
+        const uint32_t gen = wgen[pg];
+        bcache_ent_t *e = &g_bcache[(pc >> 1) & BCACHE_MASK];
+        const fh_native_block_t *b;
+        if (__builtin_expect(e->pc == pc && e->gen == gen, 1)) {
+            b = e->b;
+        } else {
+            uint32_t off = pc - g_base;
+            if (off < g_size) {
+                const uint32_t idx = off >> 1;
+                b = g_table[idx];
+                if (!b) break;
+                if (g_table_ver[idx] != gen) {
+                    if (memcmp(&g_sat->wram_hi[pc & 0xFFFFF], g_sat->boot_image + off, b->len)) {
+                        g_stats.stale++;
+                        break;
+                    }
+                    if (((pc + b->len - 1u) >> 12) == (pc >> 12)) g_table_ver[idx] = gen;
+                }
+            } else if (pc - g_ovl_lo < g_ovl_hi - g_ovl_lo) {
+                b = overlay_block(pc);
+                if (!b) break;
+                g_stats.overlay_insns += b->ninsn;
+            } else {
+                break;
+            }
+            if (((pc + b->len - 1u) >> 12) == (pc >> 12)) {
+                e->pc = pc;
+                e->gen = gen;
+                e->b = b;
+            }
+        }
+        sh2_irq_dirty = 0;
+        b->fn(c);
+        loc_blocks++;
+        loc_insns += b->ninsn;
+        if (__builtin_expect(sh2_irq_dirty | c->sleeping | c->irl | c->dma_irq, 0)) break;
+    }
+    g_stats.blocks += loc_blocks;
+    g_stats.insns += loc_insns;
+    if (c->is_slave) g_stats.slave_insns += loc_insns;
+    return c->cycles >= until;
+}
+
 static int native_hook(sh2_t *c)
 {
+    const uint32_t pc = c->pc;
     const fh_native_block_t *b;
-    uint32_t off = c->pc - g_base;
-    if (off < g_size) {
-        b = g_table[off >> 1];
-        if (!b) return 0;
-        if (memcmp(&g_sat->wram_hi[c->pc & 0xFFFFF], g_sat->boot_image + off, b->len)) {
-            g_stats.stale++;
+    if (__builtin_expect(g_mode != NATIVE_VERIFY, 1)) {
+        const uint32_t pg = (pc >> 12) & 0xFFu;
+        const uint32_t gen = g_sat->wram_hi_gen[pg];
+        bcache_ent_t *e = &g_bcache[(pc >> 1) & BCACHE_MASK];
+        if (__builtin_expect(e->pc == pc && e->gen == gen, 1)) {
+            sh2_irq_dirty = 0;
+            e->b->fn(c);
+            g_stats.blocks++;
+            g_stats.insns += e->b->ninsn;
+            if (c == &g_sat->ssh2) g_stats.slave_insns += e->b->ninsn;
+            return 1;
+        }
+        uint32_t off = pc - g_base;
+        if (off < g_size) {
+            const uint32_t idx = off >> 1;
+            b = g_table[idx];
+            if (!b) return 0;
+            if (g_table_ver[idx] != gen) {
+                if (memcmp(&g_sat->wram_hi[pc & 0xFFFFF], g_sat->boot_image + off, b->len)) {
+                    g_stats.stale++;
+                    return 0;
+                }
+                if (((pc + b->len - 1u) >> 12) == (pc >> 12)) g_table_ver[idx] = gen;
+            }
+        } else if (pc - g_ovl_lo < g_ovl_hi - g_ovl_lo) {
+            b = overlay_block(pc);
+            if (!b) return 0;
+            g_stats.overlay_insns += b->ninsn;
+        } else {
             return 0;
         }
-    } else if (c->pc - g_ovl_lo < g_ovl_hi - g_ovl_lo) {
-        b = overlay_block(c->pc);
+        if (((pc + b->len - 1u) >> 12) == (pc >> 12)) {
+            e->pc = pc;
+            e->gen = gen;
+            e->b = b;
+        }
+        sh2_irq_dirty = 0;
+        b->fn(c);
+        g_stats.blocks++;
+        g_stats.insns += b->ninsn;
+        if (c == &g_sat->ssh2) g_stats.slave_insns += b->ninsn;
+        return 1;
+    }
+
+    uint32_t off = pc - g_base;
+    if (off < g_size) {
+        const uint32_t idx = off >> 1;
+        b = g_table[idx];
         if (!b) return 0;
-        g_stats.overlay_insns += b->ninsn;   /* counted before the block may stop early */
+        const uint32_t pg = (pc >> 12) & 0xFFu;
+        const uint32_t gen = g_sat->wram_hi_gen[pg];
+        if (g_table_ver[idx] != gen) {
+            if (memcmp(&g_sat->wram_hi[pc & 0xFFFFF], g_sat->boot_image + off, b->len)) {
+                g_stats.stale++;
+                return 0;
+            }
+            if (((pc + b->len - 1u) >> 12) == (pc >> 12)) g_table_ver[idx] = gen;
+        }
+    } else if (pc - g_ovl_lo < g_ovl_hi - g_ovl_lo) {
+        b = overlay_block(pc);
+        if (!b) return 0;
+        g_stats.overlay_insns += b->ninsn;
     } else {
         return 0;
     }
-    c->last_pc = c->pc;
+    c->last_pc = pc;
     sh2_irq_dirty = 0;
     sh2_native_ran = b->ninsn;
-    if (g_mode == NATIVE_VERIFY) run_verified(c, b);
-    else b->fn(c);
+    run_verified(c, b);
     g_stats.blocks++;
     g_stats.insns += sh2_native_ran;
     if (c == &g_sat->ssh2) g_stats.slave_insns += sh2_native_ran;
@@ -217,13 +433,19 @@ static int overlays_load(saturn_t *s)
         if (disc_crc32(img, size) != o->crc) { free(img); continue; }   /* another disc: interpreter */
         ovl_rt_t *r = &g_ovl[g_novl];
         r->table = calloc(size / 2 + 1, sizeof *r->table);
-        if (!r->table) { free(img); continue; }
+        r->ver = calloc(size / 2 + 1, sizeof *r->ver);
+        if (!r->table || !r->ver) { free(r->table); free(r->ver); free(img); continue; }
         for (int k = 0; k < o->count; k++) {
             const uint32_t off = o->blocks[k].addr - o->addr;
             if (off < size) r->table[off >> 1] = &o->blocks[k];
         }
         r->o = o;
         r->image = img;
+        r->probe_off[0] = 0;
+        r->probe_off[1] = size > 0x104u ? 0x100u : 0;
+        r->probe_off[2] = size > 0x1004u ? 0x1000u : 0;
+        r->probe_off[3] = size > 8u ? ((size / 2u) & ~3u) : 0;
+        for (int j = 0; j < 4; j++) memcpy(&r->probe_val[j], img + r->probe_off[j], 4);
         g_novl++;
         if (o->addr < g_ovl_lo) g_ovl_lo = o->addr;
         if (o->addr + size > g_ovl_hi) g_ovl_hi = o->addr + size;
@@ -239,7 +461,7 @@ const char *native_overlay_file(saturn_t *s, uint32_t pc)
     if (pc - g_ovl_lo >= g_ovl_hi - g_ovl_lo) return NULL;
     for (int i = 0; i < g_novl; i++) {
         const ovl_rt_t *r = &g_ovl[i];
-        if (pc - r->o->addr < r->o->size && !memcmp(&s->wram_hi[r->o->addr & 0xFFFFF], r->image, 4)) return r->o->file;
+        if (pc - r->o->addr < r->o->size && overlay_matches(s, r)) return r->o->file;
     }
     return NULL;
 }
@@ -262,8 +484,10 @@ int native_attach(saturn_t *s, int mode, char *err, int errlen)
         return -1;
     }
     free(g_table);
+    free(g_table_ver);
     g_table = calloc(s->boot_size / 2 + 1, sizeof *g_table);
-    if (!g_table) { set_err(err, errlen, "out of memory"); return -1; }
+    g_table_ver = calloc(s->boot_size / 2 + 1, sizeof *g_table_ver);
+    if (!g_table || !g_table_ver) { set_err(err, errlen, "out of memory"); return -1; }
     for (int i = 0; i < fh_native_block_count; i++) {
         uint32_t off = fh_native_blocks[i].addr - s->boot_addr;
         if (off < s->boot_size) g_table[off >> 1] = &fh_native_blocks[i];
@@ -278,15 +502,18 @@ int native_attach(saturn_t *s, int mode, char *err, int errlen)
     g_size = s->boot_size;
     g_mode = mode;
     memset(&g_stats, 0, sizeof g_stats);
+    memset(g_bcache, 0, sizeof g_bcache);
     /* both CPUs run the same program image: the slave's jobs are game code too */
     s->msh2.native_hook = native_hook;
     s->ssh2.native_hook = native_hook;
+    s->msh2.native_run = (mode == NATIVE_VERIFY) ? NULL : native_run_slice;
+    s->ssh2.native_run = (mode == NATIVE_VERIFY) ? NULL : native_run_slice;
     return 0;
 }
 
 static void overlays_free(void)
 {
-    for (int i = 0; i < g_novl; i++) { free(g_ovl[i].table); free(g_ovl[i].image); }
+    for (int i = 0; i < g_novl; i++) { free(g_ovl[i].table); free(g_ovl[i].ver); free(g_ovl[i].image); }
     free(g_ovl);
     g_ovl = NULL;
     g_novl = g_ovl_last = 0;
@@ -298,8 +525,12 @@ void native_detach(saturn_t *s)
     overlays_free();
     s->msh2.native_hook = NULL;
     s->ssh2.native_hook = NULL;
+    s->msh2.native_run = NULL;
+    s->ssh2.native_run = NULL;
     free(g_table);
+    free(g_table_ver);
     g_table = NULL;
+    g_table_ver = NULL;
 }
 
 const native_stats_t *native_stats(void) { return &g_stats; }

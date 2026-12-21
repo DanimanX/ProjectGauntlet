@@ -6,11 +6,14 @@
 #include "sdl_compat.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 extern "C" {
 #include "disc.h"
@@ -262,9 +265,12 @@ struct Frame {
     std::vector<uint32_t> px = std::vector<uint32_t>((size_t)SAT_WIDTH * SAT_HEIGHT);
 
     // Latest picture from the VDP2 (0x00RRGGBB, w x h).
-    void set_picture(const uint32_t* src, int w, int h) {
+    const uint32_t* direct_px = nullptr;
+    void set_picture(const uint32_t* src, int w, int h, bool zero_copy = false) {
         if (!src || w <= 0 || h <= 0) return;
         gw = w; gh = h; live = true;
+        if (zero_copy) { direct_px = src; return; }
+        direct_px = nullptr;
         px.resize((size_t)w * h);
         for (size_t i = 0; i < px.size(); i++) px[i] = 0xFF000000u | src[i];
     }
@@ -285,10 +291,10 @@ struct Frame {
             if (!live && !game) sat_test_card(px.data());
             if (!game || tex_w != gw || tex_h != gh) {
                 if (game) SDL_DestroyTexture(game);
-                game = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, gw, gh);
+                game = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, gw, gh);
                 tex_w = gw; tex_h = gh;
             }
-            SDL_UpdateTexture(game, nullptr, px.data(), gw * 4);
+            SDL_UpdateTexture(game, nullptr, direct_px ? direct_px : px.data(), gw * 4);
             pic = game;
         }
         SDL_SetTextureScaleMode(pic, st.linear ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
@@ -656,7 +662,13 @@ int main(int argc, char** argv) {
     void* gpu_dev = nullptr;
     SDL_Renderer* ren = create_renderer(win, st.renderer, &gpu_dev);
     if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
+    /* Software video on handhelds (FH_SDL2) paces via frames_due(); disabling VSync avoids
+     * snapping 45-55 fps down to 30/20 fps on 60 Hz panels. */
+#ifdef FH_SDL2
+    SDL_SetRenderVSync(ren, 0);
+#else
     SDL_SetRenderVSync(ren, benchmark ? 0 : 1);
+#endif
 #ifdef FH_HAVE_GPU
     GpuHost gh;
     gh.dev = (SDL_GPUDevice*)gpu_dev;
@@ -689,9 +701,10 @@ int main(int argc, char** argv) {
         remaster.process(pcm.data(), pcmf.data(), (size_t)n, st.audio_remaster, gain);
         for (int i = 0; i < n * 2; i++) {
             const float x = pcmf[i];
-            const float m = std::fabs(x);                                  // linear to 0.5, then tanh knee to 1.0
-            const float y = m < 0.5f ? m : 0.5f + 0.5f * std::tanh((m - 0.5f) * 2.0f);
-            pcm[i] = (int16_t)std::lrint((x < 0 ? -y : y) * 32767.0f);
+            const float m = std::fabs(x);
+            /* Fast rational soft-knee limiter (avoids slow std::tanh/lrint on ARM Cortex-A53). */
+            const float y = m < 0.5f ? m : (0.5f + 0.5f * ((m - 0.5f) / (0.5f + (m - 0.5f))));
+            pcm[i] = (int16_t)((x < 0 ? -y : y) * 32767.0f);
         }
         const int q = SDL_GetAudioStreamQueued(audio);
         if (emu_frames > 60) {
@@ -706,7 +719,14 @@ int main(int argc, char** argv) {
     // clock: a frame whenever less than kAudioTarget is queued, whatever the display's
     // refresh rate (vsync only decides how often the picture is shown). Without an audio
     // device it follows the wall clock at 60 Hz.
-    constexpr int kAudioTarget = 44100 * 4 * 60 / 1000;                    // 60 ms
+    constexpr int kAudioTarget = 44100 * 4 * 120 / 1000;                   // 120 ms
+    constexpr int kAudioUrgent = 44100 * 4 * 5 / 1000;                     // 5 ms: catch up only near underrun
+    auto prefill_audio = [&]() {
+        if (!audio) return;
+        static const int16_t silence[735 * 2 * 6] = {};                    // ~100 ms silence cushion
+        SDL_PutAudioStreamData(audio, silence, sizeof silence);
+    };
+    prefill_audio();
     const double kFrameNs = 1e9 * 735.0 / 44100.0;
     double wall_due = 0;
     Uint64 wall_t0 = 0;
@@ -714,7 +734,7 @@ int main(int argc, char** argv) {
         if (benchmark) return 1;
         if (audio) {
             const int q = SDL_GetAudioStreamQueued(audio);
-            return q < kAudioTarget / 2 ? 2 : q < kAudioTarget ? 1 : 0;
+            return q < kAudioUrgent ? 2 : q < kAudioTarget ? 1 : 0;
         }
         const Uint64 now = SDL_GetTicksNS();
         if (!wall_t0) wall_t0 = now;
@@ -758,7 +778,7 @@ int main(int argc, char** argv) {
 #ifdef FH_HAVE_GPU
         if (gh.on()) { vlog_attach(sat, gh.log); vlog_resync_all(sat); }   // GPU framebuffers: all words again
 #endif
-        if (audio) rg_audio_clear(audio);
+        if (audio) { rg_audio_clear(audio); prefill_audio(); }
         remaster.reset();
         scsp_take_samples(sat, pcm.data(), (int)pcm.size() / 2);
         fr.set_picture(sat->vdp2.frame, sat->vdp2.frame_w, sat->vdp2.frame_h);
@@ -820,6 +840,50 @@ int main(int argc, char** argv) {
     long rec_n = 0;                            // --record-fps: pictures written so far
 
     bool menu_was = false;
+#ifdef RG_SDL2
+    // Dedicated emulation thread on SDL2 handhelds: overlaps saturn_run_frame()
+    // with SDL_UpdateTexture + fr.draw + SDL_RenderPresent (~4.6 ms) on the main thread.
+    std::mutex emu_mtx;
+    std::condition_variable emu_cv;
+    bool emu_busy = false, emu_has_result = false, emu_stop = false;
+    uint16_t emu_pad0 = 0xFFFF, emu_pad1 = 0xFFFF;
+    bool emu_has_pad1 = false;
+    Uint64 emu_last_ns = 0;
+    std::thread emu_thr([&]() {
+        std::unique_lock<std::mutex> lk(emu_mtx);
+        for (;;) {
+            emu_cv.wait(lk, [&]() { return emu_busy || emu_stop; });
+            if (emu_stop) break;
+            const uint16_t p0 = emu_pad0, p1 = emu_pad1;
+            const bool hp1 = emu_has_pad1;
+            lk.unlock();
+            saturn_set_pad(sat, 0, p0);
+            if (hp1) saturn_set_pad(sat, 1, p1);
+            sat->skip_video = 0;
+            const Uint64 te0 = SDL_GetTicksNS();
+            saturn_run_frame(sat);
+            const Uint64 dt = SDL_GetTicksNS() - te0;
+            lk.lock();
+            emu_last_ns = dt;
+            emu_busy = false;
+            emu_has_result = true;
+            emu_cv.notify_one();
+        }
+    });
+    auto emu_wait = [&]() {
+        std::unique_lock<std::mutex> lk(emu_mtx);
+        emu_cv.wait(lk, [&]() { return !emu_busy; });
+    };
+    auto emu_kick = [&](uint16_t p0, bool hp1, uint16_t p1) {
+        std::lock_guard<std::mutex> lk(emu_mtx);
+        emu_pad0 = p0;
+        emu_has_pad1 = hp1;
+        emu_pad1 = p1;
+        emu_busy = true;
+        emu_has_result = false;
+        emu_cv.notify_one();
+    };
+#endif
     while (running) {
         if (events_hz > 0) {
             // event times in ticks of 1/HZ s of wall-clock time, whatever the display's refresh rate
@@ -874,9 +938,24 @@ int main(int argc, char** argv) {
                 }
             } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                 const SDL_Keycode k = RG_EV_KEY(e);
-                if (k == SDLK_ESCAPE || k == SDLK_TAB) { menu = !menu; if (menu) menu_ui.open(); }
-                else if (k == SDLK_F2 && !menu) save_state();
-                else if (k == SDLK_F4 && !menu) load_state();
+                if (k == SDLK_ESCAPE || k == SDLK_TAB) {
+#ifdef RG_SDL2
+                    emu_wait();
+#endif
+                    menu = !menu; if (menu) menu_ui.open();
+                }
+                else if (k == SDLK_F2 && !menu) {
+#ifdef RG_SDL2
+                    emu_wait();
+#endif
+                    save_state();
+                }
+                else if (k == SDLK_F4 && !menu) {
+#ifdef RG_SDL2
+                    emu_wait();
+#endif
+                    load_state();
+                }
                 else if (k == SDLK_F6 || k == SDLK_F7) { slot = (slot + (k == SDLK_F7 ? 1 : 9)) % 10; notify("Slot " + std::to_string(slot)); }
                 else if (k == SDLK_F11) { st.fullscreen = !st.fullscreen; SDL_SetWindowFullscreen(win, st.fullscreen); }
                 else if (menu) apply(menu_ui.handle_key(k, st));
@@ -884,22 +963,60 @@ int main(int argc, char** argv) {
         }
 
         if (menu != menu_was) {
+#ifdef RG_SDL2
+            emu_wait();
+#endif
             if (audio) rg_audio_pause(audio, menu);
             // the key that closed the menu (Enter, Esc...) must not reach the game as well
             if (!menu) std::memset(g_keys, 0, sizeof g_keys);
             menu_was = menu;
         }
         const Uint64 tf0 = SDL_GetTicksNS();
+        Uint64 t_emu_ns = 0, t_aud_ns = 0, t_draw_ns = 0, t_pres_ns = 0;
 #ifdef FH_HAVE_GPU
         SDL_GPUCommandBuffer* gcb = gh.on() ? SDL_AcquireGPUCommandBuffer(gh.dev) : nullptr;
 #endif
         const int due = menu ? 0 : frames_due();
+#ifdef RG_SDL2
+        if (due == 0 && !menu && !benchmark && !rec_dir) {
+            SDL_Delay(2);
+            continue;
+        }
         for (int k = 0; k < due && running; k++) {
             const uint16_t padw = read_pad_port(pads, st, 0);
-            saturn_set_pad(sat, 0, padw);
-            if (pads.size() >= 2) saturn_set_pad(sat, 1, read_pad_port(pads, st, 1));
+            const bool hp1 = pads.size() >= 2;
+            const uint16_t pad1 = hp1 ? read_pad_port(pads, st, 1) : 0xFFFF;
+            if (k == 0) {
+                // If a frame was already kicked on the previous loop, collect it; otherwise run now.
+                bool had = false;
+                {
+                    std::unique_lock<std::mutex> lk(emu_mtx);
+                    if (emu_busy || emu_has_result) {
+                        emu_cv.wait(lk, [&]() { return !emu_busy; });
+                        t_emu_ns += emu_last_ns;
+                        emu_has_result = false;
+                        had = true;
+                    }
+                }
+                if (!had) {
+                    saturn_set_pad(sat, 0, padw);
+                    if (hp1) saturn_set_pad(sat, 1, pad1);
+                    sat->skip_video = (due > 1);
+                    const Uint64 te0 = SDL_GetTicksNS();
+                    saturn_run_frame(sat);
+                    t_emu_ns += SDL_GetTicksNS() - te0;
+                    sat->skip_video = 0;
+                }
+            } else {
+                saturn_set_pad(sat, 0, padw);
+                if (hp1) saturn_set_pad(sat, 1, pad1);
+                sat->skip_video = (k < due - 1);
+                const Uint64 te0 = SDL_GetTicksNS();
+                saturn_run_frame(sat);
+                t_emu_ns += SDL_GetTicksNS() - te0;
+                sat->skip_video = 0;
+            }
             if (pad_log) std::fprintf(pad_log, "%lld %04x\n", (long long)sat->frame_count, padw);
-            saturn_run_frame(sat);
             treader.update(sat->wram_hi, tel);
             {
                 const int64_t sec_off = (sat->cdb.fad >= sat->cdb.playing_start_fad)
@@ -908,7 +1025,52 @@ int main(int argc, char** argv) {
                 subs.update(sat->cdb.playing_file, ms, st.text_lang, st.subtitles);
             }
             emu_frames++;
+            const Uint64 ta0 = SDL_GetTicksNS();
             push_audio();
+            t_aud_ns += SDL_GetTicksNS() - ta0;
+            if (k == due - 1) {
+                // Snapshot VDP2 framebuffer (~280 KB memcpy, <0.1 ms) so emu_thr can immediately
+                // start the next frame while main thread runs fr.draw + SDL_RenderPresent.
+                const int fw = sat->vdp2.frame_w, fh = sat->vdp2.frame_h;
+                if (sat->vdp2.frame && fw > 0 && fh > 0) {
+                    fr.px.resize((size_t)fw * fh);
+                    std::memcpy(fr.px.data(), sat->vdp2.frame, (size_t)fw * fh * 4);
+                    fr.gw = fw; fr.gh = fh; fr.live = true;
+                    fr.direct_px = fr.px.data();
+                }
+            }
+            if (sat->quit) running = false;
+            if (max_frames >= 0 && emu_frames >= max_frames) running = false;
+        }
+        // Kick next frame asynchronously before fr.draw + SDL_RenderPresent!
+        if (running && !menu && (max_frames < 0 || emu_frames + 1 <= max_frames)) {
+            const uint16_t np0 = read_pad_port(pads, st, 0);
+            const bool nhp1 = pads.size() >= 2;
+            const uint16_t np1 = nhp1 ? read_pad_port(pads, st, 1) : 0xFFFF;
+            emu_kick(np0, nhp1, np1);
+        }
+#else
+        for (int k = 0; k < due && running; k++) {
+            const uint16_t padw = read_pad_port(pads, st, 0);
+            saturn_set_pad(sat, 0, padw);
+            if (pads.size() >= 2) saturn_set_pad(sat, 1, read_pad_port(pads, st, 1));
+            if (pad_log) std::fprintf(pad_log, "%lld %04x\n", (long long)sat->frame_count, padw);
+            sat->skip_video = (k < due - 1);
+            const Uint64 te0 = SDL_GetTicksNS();
+            saturn_run_frame(sat);
+            t_emu_ns += SDL_GetTicksNS() - te0;
+            sat->skip_video = 0;
+            treader.update(sat->wram_hi, tel);
+            {
+                const int64_t sec_off = (sat->cdb.fad >= sat->cdb.playing_start_fad)
+                                            ? (int64_t)(sat->cdb.fad - sat->cdb.playing_start_fad) : 0;
+                const int64_t ms = sec_off * 1000 / 150;
+                subs.update(sat->cdb.playing_file, ms, st.text_lang, st.subtitles);
+            }
+            emu_frames++;
+            const Uint64 ta0 = SDL_GetTicksNS();
+            push_audio();
+            t_aud_ns += SDL_GetTicksNS() - ta0;
 #ifdef FH_HAVE_GPU
             if (gcb) {
                 vlog_sync(sat);
@@ -916,9 +1078,10 @@ int main(int argc, char** argv) {
                 vlog_clear(gh.log);
             } else
 #endif
-            {
-                fr.set_picture(sat->vdp2.frame, sat->vdp2.frame_w, sat->vdp2.frame_h);
-                if (tex_pack.enabled || !tex_pack.dump_dir.empty()) {
+            if (k == due - 1) {
+                const bool need_tex = !tex_pack.dump_dir.empty() || (tex_pack.enabled && fs::is_directory(tex_pack.pack_dir));
+                fr.set_picture(sat->vdp2.frame, sat->vdp2.frame_w, sat->vdp2.frame_h, !need_tex);
+                if (need_tex) {
                     const uint64_t h = TexPack::hash_rgba(fr.px.data(), fr.gw, fr.gh);
                     tex_pack.maybe_dump(h, fr.px.data(), fr.gw, fr.gh);
                     if (const TexEntry* rep = tex_pack.lookup(h)) {
@@ -930,6 +1093,7 @@ int main(int argc, char** argv) {
             if (sat->quit) running = false;
             if (max_frames >= 0 && emu_frames >= max_frames) running = false;
         }
+#endif
 
         int ow = 0, oh = 0;
         SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
@@ -941,7 +1105,9 @@ int main(int argc, char** argv) {
             SDL_SubmitGPUCommandBuffer(gcb);
         }
 #endif
+        const Uint64 td0 = SDL_GetTicksNS();
         fr.draw(ren, ow, oh, st, tel, t, gpu_pic, gpu_pic && st.scanlines > 0, &subs);
+        t_draw_ns = SDL_GetTicksNS() - td0;
         if (menu) menu_ui.render(ren, ow, oh, st, FH_VERSION);
         if (!osd.empty() && SDL_GetTicksNS() < osd_until) {
             const float y = (float)oh - 24.0f;
@@ -994,14 +1160,40 @@ int main(int argc, char** argv) {
             }
             if (tt) SDL_DestroyTexture(tt);
         }
+        const Uint64 tp0 = SDL_GetTicksNS();
         SDL_RenderPresent(ren);
+        t_pres_ns = SDL_GetTicksNS() - tp0;
         presented++;
+        if (benchmark || av_stats) {
+            static double acc_emu = 0, acc_aud = 0, acc_draw = 0, acc_pres = 0;
+            static int acc_n = 0, acc_due = 0;
+            acc_emu += (double)t_emu_ns / 1e6;
+            acc_aud += (double)t_aud_ns / 1e6;
+            acc_draw += (double)t_draw_ns / 1e6;
+            acc_pres += (double)t_pres_ns / 1e6;
+            acc_due += due;
+            if (++acc_n >= 60) {
+                std::fprintf(stderr, "PERF fps=%.1f emu=%.1fms aud=%.1fms draw=%.1fms pres=%.1fms due=%.2f\n",
+                             fps, acc_emu / acc_n, acc_aud / acc_n, acc_draw / acc_n, acc_pres / acc_n,
+                             (double)acc_due / acc_n);
+                acc_emu = acc_aud = acc_draw = acc_pres = 0;
+                acc_n = acc_due = 0;
+            }
+        }
         if (benchmark && ++frame_no > 60) { bench_ms += (double)(SDL_GetTicksNS() - tf0) / 1e6; bench_n++; }
 
         fps_frames++;
         const Uint64 now = SDL_GetTicksNS();
         if (now - fps_t0 >= 1000000000ull) { fps = fps_frames * 1e9 / (double)(now - fps_t0); fps_frames = 0; fps_t0 = now; }
     }
+#ifdef RG_SDL2
+    {
+        std::lock_guard<std::mutex> lk(emu_mtx);
+        emu_stop = true;
+    }
+    emu_cv.notify_one();
+    if (emu_thr.joinable()) emu_thr.join();
+#endif
     if (benchmark && bench_n)
         std::fprintf(stderr, "benchmark: %ld frames, %.2f ms per frame (%.0f fps) at %dx\n", bench_n, bench_ms / (double)bench_n,
                      1000.0 * (double)bench_n / bench_ms, st.render_scale);

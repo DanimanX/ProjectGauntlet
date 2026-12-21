@@ -17,7 +17,12 @@ source $controlfolder/control.txt
 [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
 get_controls
 
-GAMEDIR="/$directory/ports/projectgauntlet"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "$directory" ] && [ -d "/$directory/ports/projectgauntlet" ]; then
+  GAMEDIR="/$directory/ports/projectgauntlet"
+else
+  GAMEDIR="$SCRIPT_DIR/projectgauntlet"
+fi
 cd "$GAMEDIR"
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 
@@ -30,8 +35,24 @@ if ! ls "$GAMEDIR"/disc/*.cue >/dev/null 2>&1; then
 fi
 
 if [ ! -f "$GAMEDIR/settings.ini" ]; then
-  printf 'bezel=0\nwindow_scale=1\nfullscreen=1\n' > "$GAMEDIR/settings.ini"
+  printf 'bezel=0\nwindow_scale=1\nfullscreen=1\nhd_textures=0\naudio_remaster=0\n' > "$GAMEDIR/settings.ini"
 fi
+
+# Unlock performance governor @ 2.0 GHz on TrimUI Smart Pro / Allwinner A133P (restored on exit)
+CPU_GOV="/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+CPU_MAX="/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+OLD_GOV=$(cat "$CPU_GOV" 2>/dev/null || true)
+OLD_MAX=$(cat "$CPU_MAX" 2>/dev/null || true)
+if [ -e "$CPU_GOV" ]; then
+  chmod a+w "$CPU_GOV" "$CPU_MAX" 2>/dev/null || true
+  echo performance > "$CPU_GOV" 2>/dev/null || true
+  echo 2000000 > "$CPU_MAX" 2>/dev/null || true
+fi
+restore_cpu() {
+  [ -n "$OLD_GOV" ] && echo "$OLD_GOV" > "$CPU_GOV" 2>/dev/null || true
+  [ -n "$OLD_MAX" ] && echo "$OLD_MAX" > "$CPU_MAX" 2>/dev/null || true
+}
+trap restore_cpu EXIT
 
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"

@@ -18,78 +18,183 @@
 
 static inline uint32_t region(uint32_t a) { return a >> 29; }
 
-static uint8_t rd8(sh2_t *c, uint32_t a)
+static inline int read_is_volatile(uint32_t a)
 {
-    switch (region(a)) {
-    case 0: case 1: return c->bus.rd8(c->bus.ctx, a & 0x1FFFFFFFu);
-    case 6: return c->cache_data[a & 0xFFF];
-    case 7: if (a >= 0xFFFFFE00u) return (uint8_t)sh2_onchip_read(c, a, 1); return 0;
-    default: return 0;
-    }
+    uint32_t pa = a & 0x07FFFFFFu;
+    return (pa >> 20) == 0x58u; /* CDB FIFO/status */
 }
 
-static uint16_t rd16(sh2_t *c, uint32_t a)
+static inline uint8_t rd8(sh2_t *c, uint32_t a)
 {
-    switch (region(a)) {
-    case 0: case 1: return c->bus.rd16(c->bus.ctx, a & 0x1FFFFFFEu);
-    case 6: return (uint16_t)(c->cache_data[a & 0xFFE] << 8 | c->cache_data[(a & 0xFFE) + 1]);
-    case 7: if (a >= 0xFFFFFE00u) return (uint16_t)sh2_onchip_read(c, a & ~1u, 2); return 0;
-    default: return 0;
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) return c->wram_hi[pa & 0xFFFFFu];
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) return c->wram_lo[pa & 0xFFFFFu];
+        }
+        if (read_is_volatile(a)) c->slice_dirty = 1;
+        return c->bus.rd8(c->bus.ctx, a & 0x1FFFFFFFu);
     }
+    if (reg == 6) return c->cache_data[a & 0xFFF];
+    if (reg == 7 && a >= 0xFFFFFE00u) { uint32_t off = a & 0x1FFu; if (off == 0x012u || off == 0x013u) c->slice_dirty = 1; return (uint8_t)sh2_onchip_read(c, a, 1); }
+    return 0;
 }
 
-static uint32_t rd32(sh2_t *c, uint32_t a)
+static inline uint16_t bswap_rd16(const uint8_t *p)
 {
-    switch (region(a)) {
-    case 0: case 1: return c->bus.rd32(c->bus.ctx, a & 0x1FFFFFFCu);
-    case 6: {
-        const uint8_t *p = &c->cache_data[a & 0xFFC];
-        return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
-    }
-    case 7: if (a >= 0xFFFFFE00u) return sh2_onchip_read(c, a & ~3u, 4); return 0;
-    default: return 0;
-    }
+    uint16_t v;
+    memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap16(v);
+#else
+    return v;
+#endif
 }
 
-static void wr8(sh2_t *c, uint32_t a, uint8_t v)
+static inline uint32_t bswap_rd32(const uint8_t *p)
 {
-    switch (region(a)) {
-    case 0: case 1: c->bus.wr8(c->bus.ctx, a & 0x1FFFFFFFu, v); break;
-    case 6: c->cache_data[a & 0xFFF] = v; break;
-    case 7: if (a >= 0xFFFFFE00u) sh2_onchip_write(c, a, v, 1); break;
-    default: break;             /* associative purge / address array: no cache modelled */
-    }
+    uint32_t v;
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(v);
+#else
+    return v;
+#endif
 }
 
-static void wr16(sh2_t *c, uint32_t a, uint16_t v)
+static inline void bswap_wr16(uint8_t *p, uint16_t v)
 {
-    switch (region(a)) {
-    case 0: case 1: c->bus.wr16(c->bus.ctx, a & 0x1FFFFFFEu, v); break;
-    case 6: c->cache_data[a & 0xFFE] = (uint8_t)(v >> 8); c->cache_data[(a & 0xFFE) + 1] = (uint8_t)v; break;
-    case 7: if (a >= 0xFFFFFE00u) sh2_onchip_write(c, a & ~1u, v, 2); break;
-    default: break;
-    }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap16(v);
+#endif
+    memcpy(p, &v, 2);
 }
 
-static void wr32(sh2_t *c, uint32_t a, uint32_t v)
+static inline void bswap_wr32(uint8_t *p, uint32_t v)
 {
-    switch (region(a)) {
-    case 0: case 1: c->bus.wr32(c->bus.ctx, a & 0x1FFFFFFCu, v); break;
-    case 6: {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    memcpy(p, &v, 4);
+}
+
+static inline uint16_t rd16(sh2_t *c, uint32_t a)
+{
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) return bswap_rd16(&c->wram_hi[pa & 0xFFFFEu]);
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) return bswap_rd16(&c->wram_lo[pa & 0xFFFFEu]);
+        }
+        if (read_is_volatile(a)) c->slice_dirty = 1;
+        return c->bus.rd16(c->bus.ctx, a & 0x1FFFFFFEu);
+    }
+    if (reg == 6) return bswap_rd16(&c->cache_data[a & 0xFFE]);
+    if (reg == 7 && a >= 0xFFFFFE00u) { uint32_t off = a & 0x1FFu; if (off == 0x012u || off == 0x013u) c->slice_dirty = 1; return (uint16_t)sh2_onchip_read(c, a & ~1u, 2); }
+    return 0;
+}
+
+static inline uint32_t rd32(sh2_t *c, uint32_t a)
+{
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) return bswap_rd32(&c->wram_hi[pa & 0xFFFFCu]);
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) return bswap_rd32(&c->wram_lo[pa & 0xFFFFCu]);
+        }
+        if (read_is_volatile(a)) c->slice_dirty = 1;
+        return c->bus.rd32(c->bus.ctx, a & 0x1FFFFFFCu);
+    }
+    if (reg == 6) return bswap_rd32(&c->cache_data[a & 0xFFC]);
+    if (reg == 7 && a >= 0xFFFFFE00u) { uint32_t off = a & 0x1FFu; if (off == 0x012u || off == 0x013u) c->slice_dirty = 1; return sh2_onchip_read(c, a & ~3u, 4); }
+    return 0;
+}
+
+static inline void wr8(sh2_t *c, uint32_t a, uint8_t v)
+{
+    c->slice_dirty = 1;
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) {
+                c->wram_hi[pa & 0xFFFFFu] = v;
+                c->wram_hi_gen[(pa >> 12) & 0xFFu]++;
+                return;
+            }
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) { c->wram_lo[pa & 0xFFFFFu] = v; return; }
+        }
+        c->bus.wr8(c->bus.ctx, a & 0x1FFFFFFFu, v);
+        return;
+    }
+    if (reg == 6) { c->cache_data[a & 0xFFF] = v; return; }
+    if (reg == 7 && a >= 0xFFFFFE00u) sh2_onchip_write(c, a, v, 1);
+}
+
+static inline void wr16(sh2_t *c, uint32_t a, uint16_t v)
+{
+    c->slice_dirty = 1;
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) {
+                bswap_wr16(&c->wram_hi[pa & 0xFFFFEu], v);
+                c->wram_hi_gen[(pa >> 12) & 0xFFu]++;
+                return;
+            }
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) {
+                bswap_wr16(&c->wram_lo[pa & 0xFFFFEu], v);
+                return;
+            }
+        }
+        c->bus.wr16(c->bus.ctx, a & 0x1FFFFFFEu, v);
+        return;
+    }
+    if (reg == 6) { c->cache_data[a & 0xFFE] = (uint8_t)(v >> 8); c->cache_data[(a & 0xFFE) + 1] = (uint8_t)v; return; }
+    if (reg == 7 && a >= 0xFFFFFE00u) sh2_onchip_write(c, a & ~1u, v, 2);
+}
+
+static inline void wr32(sh2_t *c, uint32_t a, uint32_t v)
+{
+    c->slice_dirty = 1;
+    uint32_t reg = region(a);
+    if (reg <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) {
+                bswap_wr32(&c->wram_hi[pa & 0xFFFFCu], v);
+                c->wram_hi_gen[(pa >> 12) & 0xFFu]++;
+                return;
+            }
+            if ((pa >> 20) == 2 || (pa >> 20) == 3) {
+                bswap_wr32(&c->wram_lo[pa & 0xFFFFCu], v);
+                return;
+            }
+        }
+        c->bus.wr32(c->bus.ctx, a & 0x1FFFFFFCu, v);
+        return;
+    }
+    if (reg == 6) {
         uint8_t *p = &c->cache_data[a & 0xFFC];
         p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-        break;
+        return;
     }
-    case 7: if (a >= 0xFFFFFE00u) sh2_onchip_write(c, a & ~3u, v, 4); break;
-    default: break;
-    }
+    if (reg == 7 && a >= 0xFFFFFE00u) sh2_onchip_write(c, a & ~3u, v, 4);
 }
 
 static inline uint16_t fetch(sh2_t *c, uint32_t a)
 {
     if (region(a) <= 1) {
+        if (c->wram_hi) {
+            uint32_t pa = a & 0x07FFFFFFu;
+            if (__builtin_expect(pa >= 0x06000000u, 1)) return bswap_rd16(&c->wram_hi[pa & 0xFFFFEu]);
+        }
         const uint8_t *p = c->bus.fetch_ptr(c->bus.ctx, a & 0x1FFFFFFEu);
-        if (p) return (uint16_t)(p[0] << 8 | p[1]);
+        if (p) return bswap_rd16(p);
     }
     return rd16(c, a);
 }

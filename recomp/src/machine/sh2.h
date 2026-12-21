@@ -59,9 +59,17 @@ struct sh2 {
     /* INTC */
     uint16_t ipra, iprb, vcra, vcrb, vcrc, vcrd, vcrwdt, icr_intc;
 
+    /* Fast direct WRAM pointers (NULL when bus journaling / --verify is active). */
+    uint8_t *wram_hi;
+    uint8_t *wram_lo;
+    uint32_t *wram_hi_gen;
+    int slice_dirty;            /* nonzero if any write or MMIO/onchip access occurred */
+
     /* Native code (phase 3): called before each interpreted instruction; returns nonzero if it
      * ran a recompiled block starting at pc. NULL = pure interpreter. */
     int (*native_hook)(sh2_t *c);
+    /* Fast native slice loop: runs blocks directly until c->cycles >= until or fallback needed. */
+    int (*native_run)(sh2_t *c, int64_t until);
     /* Block-entry profile: one byte per halfword of [entry_base, entry_base + entry_len),
      * set when execution arrives at that address other than by falling through. */
     uint8_t *entry_map;

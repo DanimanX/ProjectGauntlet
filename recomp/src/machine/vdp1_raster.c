@@ -3,6 +3,7 @@
 #include "vdp1_raster.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static inline uint16_t vr16(const uint8_t *vram, uint32_t a) { a &= 0x7FFFE; return (uint16_t)(vram[a] << 8 | vram[a + 1]); }
 
@@ -28,6 +29,15 @@ void v1_erase(const v1_target_t *dst, int x0, int y0, int x1, int y1, uint16_t v
     const int n = dst->scale;
     if (x1 > V1_FB_W) x1 = V1_FB_W;
     if (y1 >= V1_FB_H) y1 = V1_FB_H - 1;
+    if (x0 >= x1 || y0 > y1) return;
+    if (value == 0 && !dst->ne) {
+        const size_t stride = (size_t)(V1_FB_W * n) * 2u;
+        const size_t row_bytes = (size_t)((x1 - x0) * n) * 2u;
+        const size_t x_off = (size_t)(x0 * n) * 2u;
+        for (int y = y0 * n; y < (y1 + 1) * n; y++)
+            memset(dst->be + (size_t)y * stride + x_off, 0, row_bytes);
+        return;
+    }
     for (int y = y0 * n; y < (y1 + 1) * n; y++)
         for (int x = x0 * n; x < x1 * n; x++) fb_put(dst, x, y, value);
 }
@@ -160,23 +170,34 @@ static void raster_dda(const v1_target_t *dst, const uint8_t *vram, const v1_cmd
     const int same = (dx < 0) == (dy < 0);             /* corner pixel: (new x, old y) if dx, dy share a sign */
     int px = j->x0, py = j->y0, q = 0, ends = 0;
     if (n > 2048 * dst->scale) return;
+    const int64_t u_step = (c->textured && P > 0) ? (((int64_t)j->unum << 20) / P) : 0;
+    int64_t u_acc = 0;
+    const int64_t x_step = (n > 0) ? (((int64_t)dx << 20) / n) : 0;
+    const int64_t y_step = (n > 0) ? (((int64_t)dy << 20) / n) : 0;
+    int64_t x_acc = (int64_t)j->x0 << 20;
+    int64_t y_acc = (int64_t)j->y0 << 20;
     for (int k = 0; k <= n; k++) {
-        const int x = j->x0 + v1_dda(dx, k, n), y = j->y0 + v1_dda(dy, k, n);
+        const int x = (k == n) ? j->x1 : (int)(x_acc >> 20);
+        const int y = (k == n) ? j->y1 : (int)(y_acc >> 20);
+        x_acc += x_step;
+        y_acc += y_step;
         for (int pass = (k > 0 && x != px && y != py) ? 0 : 1; pass < 2; pass++) {
             const int ex = pass ? x : (same ? x : px), ey = pass ? y : (same ? py : y);
             const int kk = pass ? k : k - 1;
             uint16_t col = c->colr;
             int vis = 1;
             if (c->textured) {
-                vis = texel(vram, c, (int)((int64_t)q * j->unum / P), j->t, &col, &ends);
+                vis = texel(vram, c, (int)(u_acc >> 20), j->t, &col, &ends);
                 if (ends >= 2) return;
             }
+            u_acc += u_step;
             q++;
             if (vis) plot(dst, c, ex, ey, col, c->gouraud ? lerp_rgb(j->g0, j->g1, kk, n) : 0);
         }
         px = x;
         py = y;
     }
+    (void)q;
 }
 
 void v1_raster_job(const v1_target_t *dst, const uint8_t *vram, const v1_cmd_t *c, const v1_job_t *j)
@@ -188,11 +209,15 @@ void v1_raster_job(const v1_target_t *dst, const uint8_t *vram, const v1_cmd_t *
     const int sx = dx < 0 ? -1 : 1, sy = dy < 0 ? -1 : 1;
     int x = j->x0, y = j->y0, err = 0, ends = 0;
     if (n > 2048 * dst->scale) return;                  /* degenerate / off-screen garbage */
+    const int64_t u_denom = (int64_t)n + (int64_t)(j->uplus & 1);
+    const int64_t u_step = (c->textured && u_denom > 0) ? (((int64_t)j->unum << 20) / u_denom) : 0;
+    int64_t u_acc = 0;
     for (int i = 0; i <= n; i++) {
         uint16_t col = c->colr;
         int vis = 1;
         if (c->textured) {
-            vis = texel(vram, c, job_u(j, i, n), j->t, &col, &ends);
+            vis = texel(vram, c, (int)(u_acc >> 20), j->t, &col, &ends);
+            u_acc += u_step;
             if (ends >= 2) break;
         }
         const uint16_t g = c->gouraud ? lerp_rgb(j->g0, j->g1, i, n) : 0;

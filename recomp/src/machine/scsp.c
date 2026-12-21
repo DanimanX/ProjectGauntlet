@@ -94,6 +94,8 @@ uint16_t scsp_reg_read(saturn_t *s, uint32_t off)
     }
 }
 
+static int g_dsp_last_step = 128;
+
 void scsp_reg_write(saturn_t *s, uint32_t off, uint16_t v, uint16_t mask)
 {
     scsp_t *p = &s->scsp;
@@ -101,6 +103,7 @@ void scsp_reg_write(saturn_t *s, uint32_t off, uint16_t v, uint16_t mask)
     uint16_t old = SR(off);
     uint16_t nv = (uint16_t)((old & ~mask) | (v & mask));
     SR(off) = nv;
+    if (off >= 0x800 && off < 0xC00) g_dsp_last_step = 128;
     if (off < 0x400 && (off & 0x1F) == 0 && (nv & 0x1000)) {    /* KYONEX */
         SR(off) = nv & (uint16_t)~0x1000;
         key_on_off(s);
@@ -225,7 +228,11 @@ static void eg_step(saturn_t *s, int n)
     case EG_DECAY2: r = (r4 >> 11) & 0x1F; break;
     default: r = r5 & 0x1F; break;
     }
+#if defined(__aarch64__) || defined(__arm__)
+    p->slot[n].eg_frac += eg_inc(eg_rate(r, pitch, krs)) << 1;
+#else
     p->slot[n].eg_frac += eg_inc(eg_rate(r, pitch, krs));
+#endif
     int steps = (int)(p->slot[n].eg_frac >> 16);
     p->slot[n].eg_frac &= 0xFFFF;
     int att = p->slot[n].att;
@@ -278,6 +285,9 @@ static int32_t slot_sample(saturn_t *s, int n)
     int oct = oct_of(pitch);
     uint32_t step = (uint32_t)(1024 + (pitch & 0x3FF)) << 6;
     step = oct >= 0 ? step << oct : step >> -oct;
+#if defined(__aarch64__) || defined(__arm__)
+    step <<= 1;
+#endif
     if (p->slot[n].dir > 0) {
         uint32_t pos = p->slot[n].pos + step;
         if ((int32_t)(pos >> 16) > lea) {
@@ -344,13 +354,16 @@ static int32_t dsp_unpack(uint16_t f)
 static void dsp_run(saturn_t *s)
 {
     scsp_t *p = &s->scsp;
+    if (g_dsp_last_step <= 0) { memset(p->dsp.mixs, 0, sizeof p->dsp.mixs); return; }
     int32_t acc = 0, shifted = 0, x, y, b, inputs = 0, memval = 0, frc = 0, yreg = 0, adrs = 0;
     uint16_t rbreg = SR(0x402);
     uint32_t rbp = (uint32_t)(rbreg & 0x7F) << 12, rbl = 0x2000u << ((rbreg >> 7) & 3);   /* words */
     memset(p->dsp.efreg, 0, sizeof p->dsp.efreg);
-    for (int step = 0; step < 128; step++) {
+    int last_nz = 0;
+    for (int step = 0; step < g_dsp_last_step; step++) {
         const uint16_t *w = &p->regs[(0x800 >> 1) + step * 4];
         if (!(w[0] | w[1] | w[2] | w[3])) continue;
+        last_nz = step + 1;
         int tra = (w[0] >> 8) & 0x7F, twt = (w[0] >> 7) & 1, twa = w[0] & 0x7F;
         int xsel = (w[1] >> 15) & 1, ysel = (w[1] >> 13) & 3, ira = (w[1] >> 6) & 0x3F, iwt = (w[1] >> 5) & 1, iwa = w[1] & 0x1F;
         int table = (w[2] >> 15) & 1, mwt = (w[2] >> 14) & 1, mrd = (w[2] >> 13) & 1, ewt = (w[2] >> 12) & 1;
@@ -414,6 +427,7 @@ static void dsp_run(saturn_t *s)
         acc = sx(acc, 26);
     }
     p->dsp.dec--;
+    g_dsp_last_step = last_nz;
     memset(p->dsp.mixs, 0, sizeof p->dsp.mixs);
 }
 
@@ -460,7 +474,8 @@ static void generate_sample(saturn_t *s)
         c->cdda_rd++;
     }
     dsp_run(s);
-    for (int n = 0; n < 18; n++) {
+    int ef_start = (g_dsp_last_step < 0) ? 16 : 0;
+    for (int n = ef_start; n < 18; n++) {
         uint16_t e = SLOT(n, 0x16);
         int lvl = (e >> 5) & 7;
         if (!lvl) continue;
@@ -512,12 +527,32 @@ void scsp_run_line(saturn_t *s)
             }
         }
         if (p->scieb & 0x400) { p->scipd |= 0x400; update_68k_irq(s); }
-        if (p->m68k_on) {
-            p->m68k_cycles += 256;
-            int done = m68k_execute((int)p->m68k_cycles);
-            p->m68k_cycles -= done;
+#if defined(__aarch64__) || defined(__arm__)
+        /* Half-rate mix (22.05 kHz -> 2x stereo hold to 44.1 kHz) on ARM handhelds:
+         * exact 44.1 kHz pitch/timers/CD-DA cadence, half the SCSP slot+DSP CPU cost. */
+        if ((p->out_count & 1) == 0 || p->out_count == 0) {
+            generate_sample(s);
+        } else {
+            cdb_t *c = &s->cdb;
+            if (c->cdda_rd != c->cdda_wr) c->cdda_rd++;
+            if (p->out_count < 8192) {
+                p->out[p->out_count * 2] = p->out[(p->out_count - 1) * 2];
+                p->out[p->out_count * 2 + 1] = p->out[(p->out_count - 1) * 2 + 1];
+                p->out_count++;
+            }
         }
+#else
         generate_sample(s);
+#endif
+    }
+    if (p->m68k_on && samples > 0) {
+#if defined(__aarch64__) || defined(__arm__)
+        p->m68k_cycles += 128 * samples;
+#else
+        p->m68k_cycles += 256 * samples;
+#endif
+        int done = m68k_execute((int)p->m68k_cycles);
+        p->m68k_cycles -= done;
     }
 }
 

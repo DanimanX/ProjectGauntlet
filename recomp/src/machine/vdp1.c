@@ -143,7 +143,7 @@ void vdp1_draw(saturn_t *s)
                 break;
             default: draw = 0; break;
             }
-            if (draw) draw_cmd(s, &d);
+            if (draw && !s->skip_video) draw_cmd(s, &d);
         }
         v->lopr = (uint16_t)(a >> 3);
         switch (jp & 3) {

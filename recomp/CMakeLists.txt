@@ -66,8 +66,9 @@ add_library(fhmachine STATIC
   src/machine/vdp2.c
   src/machine/scsp.c
   src/machine/savestate.c)
+find_package(Threads REQUIRED)
 target_include_directories(fhmachine PUBLIC src/machine)
-target_link_libraries(fhmachine PUBLIC fhdisc musashi)
+target_link_libraries(fhmachine PUBLIC fhdisc musashi Threads::Threads)
 target_compile_options(fhmachine PRIVATE -Wall -Wextra)
 
 # Native code (phase 3): the boot program recompiled to C at build time from YOUR disc.
@@ -88,9 +89,18 @@ if(FH_DISC)
       --overlay TITLE.BIN@0x06020000
       --overlay GAME.BIN@0x06020000
       --overlay OPENING.BIN@0x06020000
+      --overlay ENDING.BIN@0x06020000
+      --overlay RANKING.BIN@0x06020000
       --overlay RVR01.BIN@0x060D3000
+      --overlay RVR02.BIN@0x060D3000
       --overlay S00.BIN@0x060E6800
-      --overlay S01.BIN@0x060E6800)
+      --overlay S01.BIN@0x060E6800
+      --overlay S02.BIN@0x060E6800
+      --overlay S03.BIN@0x060E6800
+      --overlay S04.BIN@0x060E6800
+      --overlay S05.BIN@0x060E6800
+      --overlay S06.BIN@0x060E6800
+      --overlay S07.BIN@0x060E6800)
   add_custom_command(
     OUTPUT ${FH_GEN_FILES}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/sh2recomp.py
@@ -103,7 +113,7 @@ if(FH_DISC)
     COMMENT "Recompiling Thunder Force V boot program and overlays to C (sh2recomp)"
     VERBATIM)
   add_library(fhnative STATIC src/machine/native.c src/machine/decomp_bridge.c ${FH_GEN_FILES})
-  set_source_files_properties(${FH_GEN_FILES} PROPERTIES COMPILE_OPTIONS "-w;-O1")
+  set_source_files_properties(${FH_GEN_FILES} PROPERTIES COMPILE_OPTIONS "-w;-O2")
 else()
   add_library(fhnative STATIC src/machine/native.c src/machine/decomp_bridge.c src/machine/native_none.c)
 endif()

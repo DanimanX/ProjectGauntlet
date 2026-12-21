@@ -7,7 +7,11 @@
 #include "saturn.h"
 #include "video_log.h"
 
+#include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #define REG(r, off) ((r)[(off) >> 1])
 
@@ -29,6 +33,7 @@ void vdp2_reset(saturn_t *s)
     memset(v->cram, 0, sizeof v->cram);
     memset(v->regs, 0, sizeof v->regs);
     memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
+    v->line_regs_used = 0;
     v->disp_lines = 224;
     v->disp_width = 320;
     v->frame_w = 320;
@@ -65,16 +70,32 @@ void vdp2_reg_write(saturn_t *s, uint32_t off, uint16_t val)
     off &= 0x1FE;
     if (off >= 0x120) return;
     if (off == 0x004 || off == 0x008 || off == 0x00A) return;
-    v->regs[off >> 1] = val;
-    if (off == 0x000) update_mode(v);
+    if (v->regs[off >> 1] != val) {
+        if (!v->vblank && v->line > 0 && !v->line_regs_used) {
+            for (int l = 0; l < v->line && l < 256; l++) {
+                memcpy(v->line_regs[l], v->line_regs[0], sizeof v->regs);
+                v->line_regs_valid[l] = 1;
+            }
+            v->line_regs_used = 1;
+        }
+        v->regs[off >> 1] = val;
+        if (off == 0x000) update_mode(v);
+    }
 }
 
 void vdp2_latch_line(saturn_t *s, int line)
 {
     vdp2_t *v = &s->vdp2;
     if (line < 0 || line >= 256) return;
-    memcpy(v->line_regs[line], v->regs, sizeof v->regs);
-    v->line_regs_valid[line] = 1;
+    if (line == 0) {
+        memcpy(v->line_regs[0], v->regs, sizeof v->regs);
+        v->line_regs_used = 0;
+        return;
+    }
+    if (v->line_regs_used) {
+        memcpy(v->line_regs[line], v->regs, sizeof v->regs);
+        v->line_regs_valid[line] = 1;
+    }
 }
 
 /* ---------------------------------------------------------------- colour */
@@ -91,22 +112,49 @@ static inline uint32_t rgb555(uint16_t c)
     return r << 19 | g << 11 | b << 3;
 }
 
-static uint32_t cram_color(const vdp2_t *v, const uint16_t *r, uint32_t idx, uint8_t *msb)
+/* Precomputed per-frame CRAM lookup table: bit 31 = MSB, bits 23..0 = 0xRRGGBB. */
+static uint32_t g_cram_lut[2048];
+static uint32_t g_cram_mask = 0x3FF;
+
+static void vdp2_build_cram_lut(const vdp2_t *v)
 {
-    int mode = (REG(r, 0x0E) >> 12) & 3;
+    int mode = (v->regs[0x0E >> 1] >> 12) & 3;
     if (mode == 2) {
-        uint32_t a = (idx & 0x3FF) * 4;
-        uint32_t c = (uint32_t)v->cram[a] << 24 | v->cram[a + 1] << 16 | v->cram[a + 2] << 8 | v->cram[a + 3];
-        *msb = (uint8_t)(c >> 31);
-        return (c & 0xFF) << 16 | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        g_cram_mask = 0x3FF;
+        for (uint32_t i = 0; i < 1024; i++) {
+            uint32_t a = i * 4;
+            uint32_t c = (uint32_t)v->cram[a] << 24 | (uint32_t)v->cram[a + 1] << 16 |
+                         (uint32_t)v->cram[a + 2] << 8 | v->cram[a + 3];
+            uint32_t rgb = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+            g_cram_lut[i] = (c & 0x80000000u) | rgb;
+        }
+    } else {
+        uint32_t n = (mode == 1) ? 2048u : 1024u;
+        g_cram_mask = n - 1u;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t a = i * 2;
+            uint16_t c = (uint16_t)(v->cram[a] << 8 | v->cram[a + 1]);
+            g_cram_lut[i] = ((uint32_t)(c >> 15) << 31) | rgb555(c);
+        }
     }
-    uint32_t a = (idx & (mode == 1 ? 0x7FF : 0x3FF)) * 2;
-    uint16_t c = (uint16_t)(v->cram[a] << 8 | v->cram[a + 1]);
-    *msb = (uint8_t)(c >> 15);
-    return rgb555(c);
+}
+
+static inline uint32_t cram_color(const vdp2_t *v, const uint16_t *r, uint32_t idx, uint8_t *msb)
+{
+    (void)v; (void)r;
+    uint32_t e = g_cram_lut[idx & g_cram_mask];
+    *msb = (uint8_t)(e >> 31);
+    return e & 0x00FFFFFFu;
 }
 
 /* --------------------------------------------------------------- windows */
+
+static inline int window_enabled(const uint16_t *r, int layer)
+{
+    static const uint16_t wctl_off[L_COUNT] = {0xD0, 0xD0, 0xD2, 0xD2, 0xD4, 0xD6};
+    static const int shift[L_COUNT] = {0, 8, 0, 8, 0, 0};
+    return ((REG(r, wctl_off[layer]) >> shift[layer]) & 0x0A) != 0;
+}
 
 /* Returns 1 if (x,y) is inside the layer's window region (i.e. the layer is masked there). */
 static int window_masked(const vdp2_t *v, const uint16_t *r, int layer, int x, int y)
@@ -191,61 +239,80 @@ static void nbg_config(const uint16_t *r, int n, nbg_cfg_t *c)
 
 static const int kDotBits[5] = {4, 8, 16, 16, 32};
 
-/* Fetch one dot of a cell-mode layer at plane coordinates (px, py) (wrapping over 4 planes). */
-static int nbg_cell_dot(const vdp2_t *v, const uint16_t *r, const nbg_cfg_t *c, uint32_t px, uint32_t py, px_t *out)
-{
-    const int pages_w = (c->plsz & 1) ? 2 : 1, pages_h = (c->plsz & 2) ? 2 : 1;
-    const uint32_t plane_w = 512u * (uint32_t)pages_w, plane_h = 512u * (uint32_t)pages_h;
-    px &= 2 * plane_w - 1;
-    py &= 2 * plane_h - 1;
-    int plane = (int)((py >= plane_h) * 2 + (px >= plane_w));
-    uint32_t x = px % plane_w, y = py % plane_h;
-    int page = (int)((y / 512) * (uint32_t)pages_w + x / 512);
-    x &= 511; y &= 511;
-    const int cpp = c->charsize ? 32 : 64;              /* characters per page row */
-    const int csz = c->charsize ? 16 : 8;
-    uint32_t cx = x / (uint32_t)csz, cy = y / (uint32_t)csz;
-    uint32_t pn_size = c->pn1word ? 2 : 4;
-    uint32_t page_bytes = (uint32_t)(cpp * cpp) * pn_size;
-    uint32_t pa = c->map[plane] + (uint32_t)page * page_bytes + (cy * (uint32_t)cpp + cx) * pn_size;
+typedef struct {
+    uint32_t last_pa;
     uint32_t charnum, pal;
     int hf, vf, sprio, scc;
-    if (!c->pn1word) {
-        uint16_t d1 = vram16(v, pa), d2 = vram16(v, pa + 2);
-        charnum = d2 & 0x7FFF;
-        hf = (d1 >> 14) & 1; vf = (d1 >> 15) & 1;
-        pal = d1 & 0x7F;
-        sprio = (d1 >> 13) & 1; scc = (d1 >> 12) & 1;
+    int valid;
+} nbg_tcache_t;
+
+/* Fetch one dot of a cell-mode layer at plane coordinates (px, py) (wrapping over 4 planes). */
+static inline int nbg_cell_dot(const vdp2_t *v, const uint16_t *r, const nbg_cfg_t *c,
+                               uint32_t px, uint32_t py, px_t *out, nbg_tcache_t *tc)
+{
+    const int pages_w = (c->plsz & 1) ? 2 : 1;
+    const uint32_t plane_w = 512u << (c->plsz & 1), plane_h = 512u << ((c->plsz >> 1) & 1);
+    px &= (plane_w << 1) - 1u;
+    py &= (plane_h << 1) - 1u;
+    int plane = (int)(((py >= plane_h) << 1) | (px >= plane_w));
+    uint32_t x = px & (plane_w - 1u), y = py & (plane_h - 1u);
+    int page = (int)((y >> 9) * (uint32_t)pages_w + (x >> 9));
+    x &= 511u; y &= 511u;
+    const int cshift = c->charsize ? 4 : 3;
+    const uint32_t cmask = c->charsize ? 15u : 7u;
+    const int cpp_shift = c->charsize ? 5 : 6;          /* 32 or 64 chars per page row */
+    uint32_t cx = x >> cshift, cy = y >> cshift;
+    uint32_t pn_shift = c->pn1word ? 1u : 2u;
+    uint32_t page_bytes = 1u << (cpp_shift * 2 + pn_shift);
+    uint32_t pa = c->map[plane] + (uint32_t)page * page_bytes + (((cy << cpp_shift) + cx) << pn_shift);
+    uint32_t charnum, pal;
+    int hf, vf, sprio, scc;
+    if (tc && tc->valid && tc->last_pa == pa) {
+        charnum = tc->charnum; pal = tc->pal;
+        hf = tc->hf; vf = tc->vf; sprio = tc->sprio; scc = tc->scc;
     } else {
-        uint16_t d = vram16(v, pa);
-        if (c->colors == 0) pal = (uint32_t)((d >> 12) & 0xF) | (uint32_t)c->splt << 4;
-        else pal = (uint32_t)((d >> 12) & 7) << 4;
-        if (!c->cnsm) {
-            hf = (d >> 10) & 1; vf = (d >> 11) & 1;
-            if (!c->charsize) charnum = (d & 0x3FFu) | (uint32_t)(c->spcn & 0x1F) << 10;
-            else charnum = ((d & 0x3FFu) << 2) | (uint32_t)(c->spcn & 3) | (uint32_t)(c->spcn & 0x1C) << 10;
+        if (!c->pn1word) {
+            uint16_t d1 = vram16(v, pa), d2 = vram16(v, pa + 2);
+            charnum = d2 & 0x7FFF;
+            hf = (d1 >> 14) & 1; vf = (d1 >> 15) & 1;
+            pal = d1 & 0x7F;
+            sprio = (d1 >> 13) & 1; scc = (d1 >> 12) & 1;
         } else {
-            hf = vf = 0;
-            if (!c->charsize) charnum = (d & 0xFFFu) | (uint32_t)(c->spcn & 0x1C) << 10;
-            else charnum = ((d & 0xFFFu) << 2) | (uint32_t)(c->spcn & 3) | (uint32_t)(c->spcn & 0x10) << 10;
+            uint16_t d = vram16(v, pa);
+            if (c->colors == 0) pal = (uint32_t)((d >> 12) & 0xF) | (uint32_t)c->splt << 4;
+            else pal = (uint32_t)((d >> 12) & 7) << 4;
+            if (!c->cnsm) {
+                hf = (d >> 10) & 1; vf = (d >> 11) & 1;
+                if (!c->charsize) charnum = (d & 0x3FFu) | (uint32_t)(c->spcn & 0x1F) << 10;
+                else charnum = ((d & 0x3FFu) << 2) | (uint32_t)(c->spcn & 3) | (uint32_t)(c->spcn & 0x1C) << 10;
+            } else {
+                hf = vf = 0;
+                if (!c->charsize) charnum = (d & 0xFFFu) | (uint32_t)(c->spcn & 0x1C) << 10;
+                else charnum = ((d & 0xFFFu) << 2) | (uint32_t)(c->spcn & 3) | (uint32_t)(c->spcn & 0x10) << 10;
+            }
+            sprio = c->sp_prio; scc = c->sp_cc;
         }
-        sprio = c->sp_prio; scc = c->sp_cc;
+        if (tc) {
+            tc->last_pa = pa; tc->charnum = charnum; tc->pal = pal;
+            tc->hf = hf; tc->vf = vf; tc->sprio = sprio; tc->scc = scc;
+            tc->valid = 1;
+        }
     }
-    int dx = (int)(x % (uint32_t)csz), dy = (int)(y % (uint32_t)csz);
-    if (hf) dx = csz - 1 - dx;
-    if (vf) dy = csz - 1 - dy;
+    int dx = (int)(x & cmask), dy = (int)(y & cmask);
+    if (hf) dx = (int)cmask - dx;
+    if (vf) dy = (int)cmask - dy;
     const int bits = kDotBits[c->colors > 4 ? 4 : c->colors];
-    const uint32_t cell_bytes = 8u * 8u * (uint32_t)bits / 8u;
-    uint32_t ca = charnum * 0x20;
-    if (csz == 16) ca += (uint32_t)((dy >= 8) * 2 + (dx >= 8)) * cell_bytes;
+    const uint32_t cell_bytes = (uint32_t)bits << 3;
+    uint32_t ca = charnum << 5;
+    if (c->charsize) ca += (uint32_t)(((dy >= 8) << 1) | (dx >= 8)) * cell_bytes;
     dx &= 7; dy &= 7;
-    uint32_t dot_index = (uint32_t)(dy * 8 + dx);
+    uint32_t dot_index = (uint32_t)((dy << 3) | dx);
     uint32_t dot;
     switch (bits) {
-    case 4: { uint8_t b = v->vram[(ca + dot_index / 2) & 0x7FFFF]; dot = (dx & 1) ? (b & 0xF) : (b >> 4); break; }
+    case 4: { uint8_t b = v->vram[(ca + (dot_index >> 1)) & 0x7FFFF]; dot = (dx & 1) ? (b & 0xF) : (b >> 4); break; }
     case 8: dot = v->vram[(ca + dot_index) & 0x7FFFF]; break;
-    case 16: dot = vram16(v, ca + dot_index * 2); break;
-    default: dot = vram32(v, ca + dot_index * 4); break;
+    case 16: dot = vram16(v, ca + (dot_index << 1)); break;
+    default: dot = vram32(v, ca + (dot_index << 2)); break;
     }
     uint8_t msb = 0;
     switch (c->colors) {
@@ -343,13 +410,116 @@ static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, in
         sx = (int64_t)(REG(r, base) & 0x7FF) << 16;
         sy = ((int64_t)(REG(r, base + 2) & 0x7FF) + y) << 16;
     }
+    const int win_en = window_enabled(r, n);
+    const int is_bm = (c.bitmap && n < 2);
+    const uint32_t py = (uint32_t)(sy >> 16);
+    int64_t cur_sx = sx;
+
+    /* Fast path: 1:1 non-zoomed 4bpp/8bpp cell NBG without window (99% of NBG0..3 layers). */
+    if (!is_bm && dx == 0x10000 && !win_en && c.colors <= 1) {
+        const int pages_w = (c.plsz & 1) ? 2 : 1;
+        const uint32_t plane_w = 512u << (c.plsz & 1), plane_h = 512u << ((c.plsz >> 1) & 1);
+        const uint32_t pw_mask = (plane_w << 1) - 1u, ph_mask = (plane_h << 1) - 1u;
+        const uint32_t py_w = py & ph_mask;
+        const int plane_y = (py_w >= plane_h) ? 2 : 0;
+        const uint32_t y_in_plane = py_w & (plane_h - 1u);
+        const int page_y = (int)(y_in_plane >> 9) * pages_w;
+        const uint32_t y_in_page = y_in_plane & 511u;
+        const int cshift = c.charsize ? 4 : 3;
+        const uint32_t cmask = c.charsize ? 15u : 7u;
+        const int cpp_shift = c.charsize ? 5 : 6;
+        const uint32_t cy_shift = (y_in_page >> cshift) << cpp_shift;
+        const uint32_t pn_shift = c.pn1word ? 1u : 2u;
+        const uint32_t page_bytes = 1u << (cpp_shift * 2 + pn_shift);
+        const uint32_t dy_base = y_in_page & cmask;
+        const uint32_t caos_base = (uint32_t)c.caos << 8;
+        const int sfprmd = (REG(r, 0xEA) >> (2 * c.layer)) & 3;
+        const int sfccmd = (REG(r, 0xEE) >> (2 * c.layer)) & 3;
+        const uint32_t cell_bytes = (c.colors == 0) ? 32u : 64u;
+        const uint32_t cram_mask = g_cram_mask;
+        const uint32_t *const clut = g_cram_lut;
+        const uint8_t *const vram = v->vram;
+        const int transp_off = c.transparent_off;
+
+        uint32_t px = (uint32_t)(cur_sx >> 16);
+        int x = 0;
+        while (x < width) {
+            uint32_t px_w = px & pw_mask;
+            int plane = plane_y | (px_w >= plane_w);
+            uint32_t x_in_plane = px_w & (plane_w - 1u);
+            int page = page_y + (int)(x_in_plane >> 9);
+            uint32_t x_in_page = x_in_plane & 511u;
+            uint32_t cx = x_in_page >> cshift;
+            uint32_t pa = c.map[plane] + (uint32_t)page * page_bytes + ((cy_shift + cx) << pn_shift);
+
+            uint32_t charnum, pal;
+            int hf, vf, sprio, scc;
+            if (!c.pn1word) {
+                uint16_t d1 = vram16(v, pa), d2 = vram16(v, pa + 2);
+                charnum = d2 & 0x7FFF;
+                hf = (d1 >> 14) & 1; vf = (d1 >> 15) & 1;
+                pal = d1 & 0x7F;
+                sprio = (d1 >> 13) & 1; scc = (d1 >> 12) & 1;
+            } else {
+                uint16_t d = vram16(v, pa);
+                if (c.colors == 0) pal = (uint32_t)((d >> 12) & 0xF) | (uint32_t)c.splt << 4;
+                else pal = (uint32_t)((d >> 12) & 7) << 4;
+                if (!c.cnsm) {
+                    hf = (d >> 10) & 1; vf = (d >> 11) & 1;
+                    if (!c.charsize) charnum = (d & 0x3FFu) | (uint32_t)(c.spcn & 0x1F) << 10;
+                    else charnum = ((d & 0x3FFu) << 2) | (uint32_t)(c.spcn & 3) | (uint32_t)(c.spcn & 0x1C) << 10;
+                } else {
+                    hf = vf = 0;
+                    if (!c.charsize) charnum = (d & 0xFFFu) | (uint32_t)(c.spcn & 0x1C) << 10;
+                    else charnum = ((d & 0xFFFu) << 2) | (uint32_t)(c.spcn & 3) | (uint32_t)(c.spcn & 0x10) << 10;
+                }
+                sprio = c.sp_prio; scc = c.sp_cc;
+            }
+            uint32_t dy = vf ? (cmask - dy_base) : dy_base;
+            uint32_t ca_base = charnum << 5;
+            if (c.charsize && dy >= 8) ca_base += 2u * cell_bytes;
+            uint32_t dy7 = dy & 7u;
+            uint32_t pal_base = (c.colors == 0 ? (pal << 4) : ((pal & 0x70u) << 4)) + caos_base;
+            uint8_t prio_val = (uint8_t)((sfprmd == 1) ? ((c.prio & ~1) | sprio) : c.prio);
+
+            uint32_t dx_start = x_in_page & cmask;
+            int span = (int)(cmask + 1u - dx_start);
+            if (x + span > width) span = width - x;
+            for (int i = 0; i < span; i++) {
+                uint32_t dx_cur = dx_start + (uint32_t)i;
+                if (hf) dx_cur = cmask - dx_cur;
+                uint32_t ca = ca_base + ((c.charsize && dx_cur >= 8) ? cell_bytes : 0u);
+                uint32_t dx7 = dx_cur & 7u;
+                uint32_t dot;
+                if (c.colors == 0) {
+                    uint8_t b = vram[(ca + ((dy7 << 2) | (dx7 >> 1))) & 0x7FFFFu];
+                    dot = (dx7 & 1u) ? (b & 0xFu) : (b >> 4);
+                } else {
+                    dot = vram[(ca + ((dy7 << 3) | dx7)) & 0x7FFFFu];
+                }
+                if (dot || transp_off) {
+                    uint32_t e = clut[(pal_base | dot) & cram_mask];
+                    uint8_t msb = (uint8_t)(e >> 31);
+                    out[x + i].rgb = e & 0x00FFFFFFu;
+                    out[x + i].prio = prio_val;
+                    out[x + i].msb = msb;
+                    out[x + i].cc = (uint8_t)(sfccmd == 1 ? scc : sfccmd == 3 ? msb : 1);
+                }
+            }
+            x += span;
+            px += (uint32_t)span;
+        }
+        return;
+    }
+
+    nbg_tcache_t tc = {0};
     for (int x = 0; x < width; x++) {
-        uint32_t px = (uint32_t)((sx + (int64_t)x * dx) >> 16), py = (uint32_t)(sy >> 16);
-        px_t p;
-        memset(&p, 0, sizeof p);
-        int ok = (c.bitmap && n < 2) ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p);
+        uint32_t px = (uint32_t)(cur_sx >> 16);
+        cur_sx += dx;
+        px_t p = {0};
+        int ok = is_bm ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p, &tc);
         if (!ok) continue;
-        if (window_masked(v, r, n, x, y)) continue;
+        if (win_en && window_masked(v, r, n, x, y)) continue;
         out[x] = p;
     }
 }
@@ -367,15 +537,21 @@ static void render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int 
     int ccen = (REG(r, 0xEC) >> 6) & 1;
     int cccs = (spctl >> 12) & 3, ccn = (spctl >> 8) & 7;
     const int eight = (v1->tvmr & 1) != 0;
-    if (y >= 256) return;
+    const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
+    const int sy_div = dd_interlace ? 1 : 0;
+    const int src_y = y >> sy_div;
+    if (src_y >= 256) return;
+    const int win_en = window_enabled(r, L_SPR);
     for (int x = 0; x < width; x++) {
         uint16_t pix;
-        if (eight) pix = fb[y * 1024 + x];
-        else pix = (uint16_t)(fb[(y * 512 + x) * 2] << 8 | fb[(y * 512 + x) * 2 + 1]);
+        if (eight) pix = fb[src_y * 1024 + x];
+        else {
+            int sx = (width > 512) ? (x >> 1) : x;
+            pix = (uint16_t)(fb[(src_y * 512 + sx) * 2] << 8 | fb[(src_y * 512 + sx) * 2 + 1]);
+        }
         if (!pix) continue;
-        if (window_masked(v, r, L_SPR, x, y)) continue;
-        px_t p;
-        memset(&p, 0, sizeof p);
+        if (win_en && window_masked(v, r, L_SPR, x, y)) continue;
+        px_t p = {0};
         int pr = 0, cc = 0;
         uint32_t dc;
         if (!eight && clmd && (pix & 0x8000)) {         /* RGB sprite pixel */
@@ -489,6 +665,155 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
         dkax = (int64_t)(int32_t)vram32(v, rpta + 0x5C);
         ka += dkast * y;
     }
+    const int win_en = window_enabled(r, L_RBG0);
+    int64_t cur_xsp = xsp, cur_ysp = ysp;
+
+    /* Fast path: cell-mode 4bpp/8bpp RBG0 without window (Stage 1..7 3D ground/sky). */
+    if (!c.bitmap && !win_en && c.colors <= 1) {
+        const int pages_w = (c.plsz & 1) ? 2 : 1;
+        const uint32_t plane_w = 512u << (c.plsz & 1), plane_h = 512u << ((c.plsz >> 1) & 1);
+        const uint32_t pw_mask = (plane_w << 1) - 1u, ph_mask = (plane_h << 1) - 1u;
+        const uint32_t pwx_mask = plane_w - 1u, phy_mask = plane_h - 1u;
+        const int cshift = c.charsize ? 4 : 3;
+        const uint32_t cmask = c.charsize ? 15u : 7u;
+        const int cpp_shift = c.charsize ? 5 : 6;
+        const uint32_t pn_shift = c.pn1word ? 1u : 2u;
+        const uint32_t page_bytes = 1u << (cpp_shift * 2 + pn_shift);
+        const uint32_t caos_base = (uint32_t)c.caos << 8;
+        const int sfprmd = (REG(r, 0xEA) >> (2 * c.layer)) & 3;
+        const int sfccmd = (REG(r, 0xEE) >> (2 * c.layer)) & 3;
+        const uint32_t cell_bytes = (c.colors == 0) ? 32u : 64u;
+        const uint32_t cram_mask = g_cram_mask;
+        const uint32_t *const clut = g_cram_lut;
+        const uint8_t *const vram = v->vram;
+        const int transp_off = c.transparent_off;
+
+        uint32_t last_pa = 0xFFFFFFFFu, charnum = 0, pal_base = 0;
+        int hf = 0, vf = 0, scc = 0;
+        uint8_t prio_val = (uint8_t)c.prio;
+
+        /* When k_enable==0 or dkax==0 (constant coefficient across the scanline — standard
+         * Saturn 3D horizon/floor RBG0), hoist coefficient fetch and 64-bit multiplies out
+         * of the per-pixel loop! */
+        const int line_const_k = (!k_enable || dkax == 0);
+        int64_t fx = 0, fy = 0, dfx = 0, dfy = 0;
+        if (line_const_k) {
+            int64_t lkx = kx, lky = ky;
+            if (k_enable) {
+                const int32_t idx = (int32_t)(ka >> 16);
+                if (k_word1) {
+                    uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                    if (cw & 0x8000) return;
+                    int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
+                    if (k_mode == 0) { lkx = lky = kv; }
+                    else if (k_mode == 1) lkx = kv;
+                    else if (k_mode == 2) lky = kv;
+                } else {
+                    uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                    if (cd & 0x80000000u) return;
+                    int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
+                    if (k_mode == 0) { lkx = lky = kv; }
+                    else if (k_mode == 1) lkx = kv;
+                    else if (k_mode == 2) lky = kv;
+                }
+            }
+            fx = ((lkx * cur_xsp) >> 16) + xp;
+            fy = ((lky * cur_ysp) >> 16) + yp;
+            dfx = (lkx * dxp) >> 16;
+            dfy = (lky * dyp) >> 16;
+        }
+
+        for (int x = 0; x < width; x++) {
+            uint32_t px, py;
+            if (line_const_k) {
+                px = (uint32_t)(fx >> 16) & pw_mask;
+                py = (uint32_t)(fy >> 16) & ph_mask;
+                fx += dfx;
+                fy += dfy;
+            } else {
+                int64_t cur_kx = kx, cur_ky = ky;
+                const int32_t idx = (int32_t)(ka >> 16);
+                ka += dkax;
+                if (k_word1) {
+                    uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                    if (cw & 0x8000) { cur_xsp += dxp; cur_ysp += dyp; continue; }
+                    int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
+                    if (k_mode == 0) { cur_kx = cur_ky = kv; }
+                    else if (k_mode == 1) cur_kx = kv;
+                    else if (k_mode == 2) cur_ky = kv;
+                } else {
+                    uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                    if (cd & 0x80000000u) { cur_xsp += dxp; cur_ysp += dyp; continue; }
+                    int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
+                    if (k_mode == 0) { cur_kx = cur_ky = kv; }
+                    else if (k_mode == 1) cur_kx = kv;
+                    else if (k_mode == 2) cur_ky = kv;
+                }
+                px = (uint32_t)((((cur_kx * cur_xsp) >> 16) + xp) >> 16) & pw_mask;
+                py = (uint32_t)((((cur_ky * cur_ysp) >> 16) + yp) >> 16) & ph_mask;
+                cur_xsp += dxp;
+                cur_ysp += dyp;
+            }
+
+            int plane = (int)(((py >= plane_h) << 1) | (px >= plane_w));
+            uint32_t xi = px & pwx_mask, yi = py & phy_mask;
+            int page = (int)((yi >> 9) * (uint32_t)pages_w + (xi >> 9));
+            xi &= 511u; yi &= 511u;
+            uint32_t pa = c.map[plane] + (uint32_t)page * page_bytes + ((((yi >> cshift) << cpp_shift) + (xi >> cshift)) << pn_shift);
+            if (pa != last_pa) {
+                last_pa = pa;
+                uint32_t pal;
+                int sprio;
+                if (!c.pn1word) {
+                    uint16_t d1 = vram16(v, pa), d2 = vram16(v, pa + 2);
+                    charnum = d2 & 0x7FFF;
+                    hf = (d1 >> 14) & 1; vf = (d1 >> 15) & 1;
+                    pal = d1 & 0x7F;
+                    sprio = (d1 >> 13) & 1; scc = (d1 >> 12) & 1;
+                } else {
+                    uint16_t d = vram16(v, pa);
+                    if (c.colors == 0) pal = (uint32_t)((d >> 12) & 0xF) | (uint32_t)c.splt << 4;
+                    else pal = (uint32_t)((d >> 12) & 7) << 4;
+                    if (!c.cnsm) {
+                        hf = (d >> 10) & 1; vf = (d >> 11) & 1;
+                        if (!c.charsize) charnum = (d & 0x3FFu) | (uint32_t)(c.spcn & 0x1F) << 10;
+                        else charnum = ((d & 0x3FFu) << 2) | (uint32_t)(c.spcn & 3) | (uint32_t)(c.spcn & 0x1C) << 10;
+                    } else {
+                        hf = vf = 0;
+                        if (!c.charsize) charnum = (d & 0xFFFu) | (uint32_t)(c.spcn & 0x1C) << 10;
+                        else charnum = ((d & 0xFFFu) << 2) | (uint32_t)(c.spcn & 3) | (uint32_t)(c.spcn & 0x10) << 10;
+                    }
+                    sprio = c.sp_prio; scc = c.sp_cc;
+                }
+                pal_base = (c.colors == 0 ? (pal << 4) : ((pal & 0x70u) << 4)) + caos_base;
+                prio_val = (uint8_t)((sfprmd == 1) ? ((c.prio & ~1) | sprio) : c.prio);
+            }
+            uint32_t dx_cur = xi & cmask, dy_cur = yi & cmask;
+            if (hf) dx_cur = cmask - dx_cur;
+            if (vf) dy_cur = cmask - dy_cur;
+            uint32_t ca = charnum << 5;
+            if (c.charsize) ca += (uint32_t)(((dy_cur >= 8) << 1) | (dx_cur >= 8)) * cell_bytes;
+            uint32_t dx7 = dx_cur & 7u, dy7 = dy_cur & 7u;
+            uint32_t dot;
+            if (c.colors == 0) {
+                uint8_t b = vram[(ca + ((dy7 << 2) | (dx7 >> 1))) & 0x7FFFFu];
+                dot = (dx7 & 1u) ? (b & 0xFu) : (b >> 4);
+            } else {
+                dot = vram[(ca + ((dy7 << 3) | dx7)) & 0x7FFFFu];
+            }
+            if (dot || transp_off) {
+                uint32_t e = clut[(pal_base | dot) & cram_mask];
+                uint8_t msb = (uint8_t)(e >> 31);
+                out[x].rgb = e & 0x00FFFFFFu;
+                out[x].prio = prio_val;
+                out[x].msb = msb;
+                out[x].cc = (uint8_t)(sfccmd == 1 ? scc : sfccmd == 3 ? msb : 1);
+            }
+        }
+        return;
+    }
+
+    nbg_tcache_t tc = {0};
     for (int x = 0; x < width; x++) {
         int64_t cur_kx = kx, cur_ky = ky;
         if (k_enable) {
@@ -496,48 +821,33 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
             ka += dkax;
             if (k_word1) {
                 uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
-                if (cw & 0x8000) continue;
+                if (cw & 0x8000) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                 int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
                 if (k_mode == 0) { cur_kx = cur_ky = kv; }
                 else if (k_mode == 1) cur_kx = kv;
                 else if (k_mode == 2) cur_ky = kv;
             } else {
                 uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
-                if (cd & 0x80000000u) continue;
+                if (cd & 0x80000000u) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                 int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
                 if (k_mode == 0) { cur_kx = cur_ky = kv; }
                 else if (k_mode == 1) cur_kx = kv;
                 else if (k_mode == 2) cur_ky = kv;
             }
         }
-        int64_t X = ((cur_kx * (xsp + dxp * x)) >> 16) + xp;
-        int64_t Y = ((cur_ky * (ysp + dyp * x)) >> 16) + yp;
+        int64_t X = ((cur_kx * cur_xsp) >> 16) + xp;
+        int64_t Y = ((cur_ky * cur_ysp) >> 16) + yp;
+        cur_xsp += dxp;
+        cur_ysp += dyp;
         uint32_t px = (uint32_t)(X >> 16), py = (uint32_t)(Y >> 16);
-        px_t p;
-        memset(&p, 0, sizeof p);
-        int ok = c.bitmap ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p);
-        if (!ok || window_masked(v, r, L_RBG0, x, y)) continue;
+        px_t p = {0};
+        int ok = c.bitmap ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p, &tc);
+        if (!ok || (win_en && window_masked(v, r, L_RBG0, x, y))) continue;
         out[x] = p;
     }
 }
 
 /* ------------------------------------------------------------ compose */
-
-static uint32_t color_offset(const uint16_t *r, int layer, uint32_t rgb)
-{
-    static const int bit[L_COUNT + 1] = {0, 1, 2, 3, 4, 6, 5};
-    uint16_t en = REG(r, 0x110), sel = REG(r, 0x112);
-    if (!((en >> bit[layer]) & 1)) return rgb;
-    int b = (sel >> bit[layer]) & 1;
-    int orr = (int16_t)(REG(r, b ? 0x11A : 0x114) << 7) >> 7;
-    int og = (int16_t)(REG(r, b ? 0x11C : 0x116) << 7) >> 7;
-    int ob = (int16_t)(REG(r, b ? 0x11E : 0x118) << 7) >> 7;
-    int R = (int)((rgb >> 16) & 0xFF) + orr, G = (int)((rgb >> 8) & 0xFF) + og, B = (int)(rgb & 0xFF) + ob;
-    R = R < 0 ? 0 : R > 255 ? 255 : R;
-    G = G < 0 ? 0 : G > 255 ? 255 : G;
-    B = B < 0 ? 0 : B > 255 ? 255 : B;
-    return (uint32_t)(R << 16 | G << 8 | B);
-}
 
 static uint32_t blend(uint32_t top, uint32_t under, int ratio, int add)
 {
@@ -551,71 +861,266 @@ static uint32_t blend(uint32_t top, uint32_t under, int ratio, int add)
     return out;
 }
 
-static int layer_ratio(const uint16_t *r, int layer)
+static inline uint32_t apply_co(uint32_t rgb, int orr, int og, int ob)
 {
-    switch (layer) {
-    case L_NBG0: return REG(r, 0x108) & 0x1F;
-    case L_NBG1: return (REG(r, 0x108) >> 8) & 0x1F;
-    case L_NBG2: return REG(r, 0x10A) & 0x1F;
-    case L_NBG3: return (REG(r, 0x10A) >> 8) & 0x1F;
-    case L_RBG0: return REG(r, 0x10C) & 0x1F;
-    default: return 0;
-    }
+    int R = (int)((rgb >> 16) & 0xFF) + orr;
+    int G = (int)((rgb >> 8) & 0xFF) + og;
+    int B = (int)(rgb & 0xFF) + ob;
+    R = R < 0 ? 0 : R > 255 ? 255 : R;
+    G = G < 0 ? 0 : G > 255 ? 255 : G;
+    B = B < 0 ? 0 : B > 255 ? 255 : B;
+    return (uint32_t)(R << 16 | G << 8 | B);
 }
 
-void vdp2_render_frame(saturn_t *s)
+static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
 {
     vdp2_t *v = &s->vdp2;
     const int width = v->disp_width;
-    const int height = v->disp_lines;
-    static px_t lay[L_COUNT][704];
-    vlog_compose(s);
-    v->frame_w = width;
-    v->frame_h = height;
-    for (int y = 0; y < height; y++) {
-        const uint16_t *r = v->line_regs_valid[y] ? v->line_regs[y] : v->regs;
+    px_t lay[L_COUNT][704];
+    static const int cc_bit[L_COUNT] = {0, 1, 2, 3, 4, 6};
+    static const int co_bit[L_COUNT + 1] = {0, 1, 2, 3, 4, 6, 5};
+    static const int order[L_COUNT] = {L_SPR, L_RBG0, L_NBG0, L_NBG1, L_NBG2, L_NBG3};
+
+    const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
+    for (int y = y_start; y < y_end; y += y_step) {
+        const int lr_y = dd_interlace ? (y >> 1) : y;
+        const uint16_t *r = v->line_regs_valid[lr_y] ? v->line_regs[lr_y] : v->regs;
         uint32_t *dst = v->frame + (size_t)y * (size_t)width;
         if (!(REG(r, 0x00) & 0x8000)) {                 /* display off */
             memset(dst, 0, (size_t)width * 4);
             continue;
         }
-        memset(lay, 0, sizeof lay);
-        for (int n = 0; n < 4; n++) render_nbg_line(v, r, n, y, width, lay[n]);
-        render_rbg0_line(v, r, y, width, lay[L_RBG0]);
+        const uint16_t bgon = REG(r, 0x20);
+        int active[L_COUNT];
+        int nactive = 0;
+
+        /* Render only enabled layers and only zero their line buffers. */
+        memset(lay[L_SPR], 0, (size_t)width * sizeof(px_t));
         render_sprite_line(s, r, y, width, lay[L_SPR]);
+        active[nactive++] = L_SPR;
+
+        if (bgon & 0x10) {
+            memset(lay[L_RBG0], 0, (size_t)width * sizeof(px_t));
+            render_rbg0_line(v, r, y, width, lay[L_RBG0]);
+            active[nactive++] = L_RBG0;
+        }
+        for (int n = 0; n < 4; n++) {
+            if (bgon & (1u << n)) {
+                memset(lay[n], 0, (size_t)width * sizeof(px_t));
+                render_nbg_line(v, r, n, y, width, lay[n]);
+                active[nactive++] = n;
+            }
+        }
+        (void)order;
+
+        /* Hoist per-line color offset, ratio and CC parameters out of the x loop. */
+        const uint16_t co_en_reg = REG(r, 0x110), co_sel_reg = REG(r, 0x112);
+        const int coa_r = (int16_t)(REG(r, 0x114) << 7) >> 7;
+        const int coa_g = (int16_t)(REG(r, 0x116) << 7) >> 7;
+        const int coa_b = (int16_t)(REG(r, 0x118) << 7) >> 7;
+        const int cob_r = (int16_t)(REG(r, 0x11A) << 7) >> 7;
+        const int cob_g = (int16_t)(REG(r, 0x11C) << 7) >> 7;
+        const int cob_b = (int16_t)(REG(r, 0x11E) << 7) >> 7;
+        int co_en[L_COUNT + 1], co_r[L_COUNT + 1], co_g[L_COUNT + 1], co_b[L_COUNT + 1];
+        for (int l = 0; l <= L_COUNT; l++) {
+            co_en[l] = (co_en_reg >> co_bit[l]) & 1;
+            if ((co_sel_reg >> co_bit[l]) & 1) { co_r[l] = cob_r; co_g[l] = cob_g; co_b[l] = cob_b; }
+            else { co_r[l] = coa_r; co_g[l] = coa_g; co_b[l] = coa_b; }
+        }
+        const int l_ratio[L_COUNT] = {
+            REG(r, 0x108) & 0x1F, (REG(r, 0x108) >> 8) & 0x1F,
+            REG(r, 0x10A) & 0x1F, (REG(r, 0x10A) >> 8) & 0x1F,
+            REG(r, 0x10C) & 0x1F, 0
+        };
 
         /* back screen */
         uint32_t bkta = (((uint32_t)REG(r, 0xAC) << 16 | REG(r, 0xAE)) & 0x7FFFF) * 2;
         uint32_t back = rgb555(vram16(v, (REG(r, 0xAC) & 0x8000) ? bkta + (uint32_t)y * 2 : bkta));
+        uint32_t back_co = co_en[L_COUNT] ? apply_co(back, co_r[L_COUNT], co_g[L_COUNT], co_b[L_COUNT]) : back;
         const uint16_t ccctl = REG(r, 0xEC);
-        static const int cc_bit[L_COUNT] = {0, 1, 2, 3, 4, 6};
-        static const int order[L_COUNT] = {L_SPR, L_RBG0, L_NBG0, L_NBG1, L_NBG2, L_NBG3};
-        for (int x = 0; x < width; x++) {
-            int top = -1, second = -1, tp = 0, sp = 0;
-            int shadow = 0;
-            for (int k = 0; k < L_COUNT; k++) {
-                int l = order[k];
-                const px_t *p = &lay[l][x];
-                if (!p->prio) continue;
-                if (l == L_SPR && p->shadow) { shadow = 1; continue; }
-                if (p->prio > tp) { second = top; sp = tp; top = l; tp = p->prio; }
-                else if (p->prio > sp) { second = l; sp = p->prio; }
+        const int cc_add = (ccctl >> 8) & 1;
+
+        if (co_en_reg == 0 && (ccctl & 0x7Fu) == 0) {
+            /* Fast path: no color offset and no color calculation on this scanline. */
+            for (int x = 0; x < width; x++) {
+                int top = -1, tp = 0, shadow = 0;
+                for (int k = 0; k < nactive; k++) {
+                    int l = active[k];
+                    const px_t *p = &lay[l][x];
+                    if (!p->prio) continue;
+                    if (l == L_SPR && p->shadow) { shadow = 1; continue; }
+                    if (p->prio > tp) { top = l; tp = p->prio; }
+                }
+                if (top < 0) { dst[x] = back; continue; }
+                uint32_t col = lay[top][x].rgb;
+                if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7F;
+                dst[x] = col;
             }
-            uint32_t col, under;
-            if (top < 0) { dst[x] = color_offset(r, L_COUNT, back) ; continue; }
-            col = lay[top][x].rgb;
-            under = second >= 0 ? lay[second][x].rgb : back;
-            int cc_layer_en = top == L_SPR ? lay[top][x].cc : ((ccctl >> cc_bit[top]) & 1) && lay[top][x].cc;
-            if (cc_layer_en) {
-                int ratio = top == L_SPR ? lay[top][x].ratio : layer_ratio(r, top);
-                if (second >= 0) under = color_offset(r, second, under);
-                col = blend(color_offset(r, top, col), under, ratio, (ccctl >> 8) & 1);
-            } else {
-                col = color_offset(r, top, col);
+        } else {
+            for (int x = 0; x < width; x++) {
+                int top = -1, second = -1, tp = 0, sp = 0;
+                int shadow = 0;
+                for (int k = 0; k < nactive; k++) {
+                    int l = active[k];
+                    const px_t *p = &lay[l][x];
+                    if (!p->prio) continue;
+                    if (l == L_SPR && p->shadow) { shadow = 1; continue; }
+                    if (p->prio > tp) { second = top; sp = tp; top = l; tp = p->prio; }
+                    else if (p->prio > sp) { second = l; sp = p->prio; }
+                }
+                if (top < 0) { dst[x] = back_co; continue; }
+                uint32_t col = lay[top][x].rgb;
+                if (co_en[top]) col = apply_co(col, co_r[top], co_g[top], co_b[top]);
+                int cc_layer_en = top == L_SPR ? lay[top][x].cc : ((ccctl >> cc_bit[top]) & 1) && lay[top][x].cc;
+                if (cc_layer_en) {
+                    int ratio = top == L_SPR ? lay[top][x].ratio : l_ratio[top];
+                    uint32_t under = second >= 0 ? lay[second][x].rgb : back;
+                    if (second >= 0 && co_en[second]) under = apply_co(under, co_r[second], co_g[second], co_b[second]);
+                    col = blend(col, under, ratio, cc_add);
+                }
+                if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7F;
+                dst[x] = col;
             }
-            if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7F;
-            dst[x] = col;
         }
     }
+}
+
+#if !defined(_WIN32)
+#define VDP2_WORKERS 3
+typedef struct {
+    saturn_t sat_snap;          /* only vdp2 + vdp1.fb/tvmr are populated for async render */
+    uint32_t *frame_buf[2];
+    int back_idx;
+    int pending;
+    int out_w, out_h;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_go;
+    pthread_cond_t cv_done;
+    pthread_t th[VDP2_WORKERS];
+    int y0[VDP2_WORKERS], y1[VDP2_WORKERS];
+    uint64_t gen;
+    int remaining;
+    int started;
+} vdp2_pool_t;
+
+static vdp2_pool_t g_vdp2_pool;
+
+static void *vdp2_worker_fn(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_vdp2_pool.mu);
+        while (g_vdp2_pool.gen == seen)
+            pthread_cond_wait(&g_vdp2_pool.cv_go, &g_vdp2_pool.mu);
+        seen = g_vdp2_pool.gen;
+        int y0 = g_vdp2_pool.y0[id], y1 = g_vdp2_pool.y1[id];
+        pthread_mutex_unlock(&g_vdp2_pool.mu);
+
+        if (y0 < y1) vdp2_render_band(&g_vdp2_pool.sat_snap, y0, y1, VDP2_WORKERS);
+
+        pthread_mutex_lock(&g_vdp2_pool.mu);
+        if (--g_vdp2_pool.remaining == 0)
+            pthread_cond_signal(&g_vdp2_pool.cv_done);
+        pthread_mutex_unlock(&g_vdp2_pool.mu);
+    }
+    return NULL;
+}
+
+static void vdp2_pool_init(saturn_t *s)
+{
+    if (g_vdp2_pool.started) return;
+    g_vdp2_pool.frame_buf[0] = s->vdp2.frame;
+    g_vdp2_pool.frame_buf[1] = (uint32_t *)calloc(704 * 512, 4);
+    g_vdp2_pool.back_idx = 1;
+    pthread_mutex_init(&g_vdp2_pool.mu, NULL);
+    pthread_cond_init(&g_vdp2_pool.cv_go, NULL);
+    pthread_cond_init(&g_vdp2_pool.cv_done, NULL);
+    for (int i = 0; i < VDP2_WORKERS; i++)
+        pthread_create(&g_vdp2_pool.th[i], NULL, vdp2_worker_fn, (void *)(intptr_t)i);
+    g_vdp2_pool.started = 1;
+}
+
+void vdp2_sync(saturn_t *s)
+{
+    if (!g_vdp2_pool.started || !g_vdp2_pool.pending) return;
+    pthread_mutex_lock(&g_vdp2_pool.mu);
+    while (g_vdp2_pool.remaining > 0)
+        pthread_cond_wait(&g_vdp2_pool.cv_done, &g_vdp2_pool.mu);
+    pthread_mutex_unlock(&g_vdp2_pool.mu);
+    g_vdp2_pool.pending = 0;
+    if (s) {
+        s->vdp2.frame = g_vdp2_pool.frame_buf[g_vdp2_pool.back_idx];
+        s->vdp2.frame_w = g_vdp2_pool.out_w;
+        s->vdp2.frame_h = g_vdp2_pool.out_h;
+        g_vdp2_pool.back_idx ^= 1;
+    }
+}
+#else
+void vdp2_sync(saturn_t *s) { (void)s; }
+#endif
+
+void vdp2_render_frame(saturn_t *s)
+{
+    vdp2_t *v = &s->vdp2;
+    const int width = v->disp_width;
+    const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
+    const int height = dd_interlace ? (v->disp_lines * 2) : v->disp_lines;
+    vlog_compose(s);
+#if !defined(_WIN32)
+    vdp2_pool_init(s);
+    /* Wait for previous frame's async VDP2 render (normally already done while CPU ran!)
+     * and publish it as the front buffer. */
+    vdp2_sync(s);
+
+    /* Snapshot only dirty 8 KB VDP2 VRAM chunks + active line_regs + displayed VDP1 FB lines. */
+    vdp2_t *sv = &g_vdp2_pool.sat_snap.vdp2;
+    vdp1_t *sv1 = &g_vdp2_pool.sat_snap.vdp1;
+    uint64_t dm = v->vram_dirty;
+    v->vram_dirty = 0;
+    while (dm) {
+        int c = __builtin_ctzll(dm);
+        dm &= dm - 1;
+        memcpy(sv->vram + ((size_t)c << 13), v->vram + ((size_t)c << 13), 8192);
+    }
+    memcpy(sv->cram, v->cram, sizeof v->cram);
+    memcpy(sv->regs, v->regs, sizeof v->regs);
+    if (v->line_regs_used) {
+        memcpy(sv->line_regs, v->line_regs, (size_t)v->disp_lines * sizeof v->line_regs[0]);
+        memcpy(sv->line_regs_valid, v->line_regs_valid, (size_t)v->disp_lines);
+    } else {
+        memset(sv->line_regs_valid, 0, (size_t)v->disp_lines);
+    }
+    sv->disp_width = v->disp_width;
+    sv->disp_lines = v->disp_lines;
+    sv->frame = g_vdp2_pool.frame_buf[g_vdp2_pool.back_idx];
+    sv1->tvmr = s->vdp1.tvmr;
+    sv1->draw_fb = s->vdp1.draw_fb;
+    size_t fb_bytes = (size_t)v->disp_lines * 1024u;
+    if (fb_bytes > sizeof sv1->fb[0]) fb_bytes = sizeof sv1->fb[0];
+    memcpy(sv1->fb[sv1->draw_fb ^ 1], s->vdp1.fb[s->vdp1.draw_fb ^ 1], fb_bytes);
+
+    vdp2_build_cram_lut(sv);
+    g_vdp2_pool.out_w = width;
+    g_vdp2_pool.out_h = height;
+
+    pthread_mutex_lock(&g_vdp2_pool.mu);
+    for (int i = 0; i < VDP2_WORKERS; i++) {
+        g_vdp2_pool.y0[i] = i;
+        g_vdp2_pool.y1[i] = height;
+    }
+    g_vdp2_pool.remaining = VDP2_WORKERS;
+    g_vdp2_pool.pending = 1;
+    g_vdp2_pool.gen++;
+    pthread_cond_broadcast(&g_vdp2_pool.cv_go);
+    pthread_mutex_unlock(&g_vdp2_pool.mu);
+    if (v->frame_w == 0) { v->frame_w = width; v->frame_h = height; }
+#else
+    vdp2_build_cram_lut(v);
+    v->frame_w = width;
+    v->frame_h = height;
+    vdp2_render_band(s, 0, height, 1);
+#endif
     memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
+    v->line_regs_used = 0;
 }
