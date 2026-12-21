@@ -661,7 +661,7 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
     const uint32_t k_base = (uint32_t)(REG(r, 0xB6) & 7) << 17;
     int64_t ka = 0, dkast = 0, dkax = 0;
     if (k_enable) {
-        ka = (int64_t)(int32_t)vram32(v, rpta + 0x54);
+        ka = (int64_t)(uint64_t)vram32(v, rpta + 0x54);
         dkast = (int64_t)(int32_t)vram32(v, rpta + 0x58);
         dkax = (int64_t)(int32_t)vram32(v, rpta + 0x5C);
         ka += dkast * y;
@@ -701,16 +701,16 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
         if (line_const_k) {
             int64_t lkx = kx, lky = ky;
             if (k_enable) {
-                const int32_t idx = (int32_t)(ka >> 16);
+                const uint32_t idx = (uint32_t)((uint64_t)ka >> 16) & 0xFFFFu;
                 if (k_word1) {
-                    uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                    uint16_t cw = vram16(v, k_base + ((idx * 2u) & 0x3FFFEu));
                     if (cw & 0x8000) return;
                     int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
                     if (k_mode == 0) { lkx = lky = kv; }
                     else if (k_mode == 1) lkx = kv;
                     else if (k_mode == 2) lky = kv;
                 } else {
-                    uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                    uint32_t cd = vram32(v, k_base + ((idx * 4u) & 0x3FFFCu));
                     if (cd & 0x80000000u) return;
                     int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
                     if (k_mode == 0) { lkx = lky = kv; }
@@ -733,17 +733,17 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
                 fy += dfy;
             } else {
                 int64_t cur_kx = kx, cur_ky = ky;
-                const int32_t idx = (int32_t)(ka >> 16);
+                const uint32_t idx = (uint32_t)((uint64_t)ka >> 16) & 0xFFFFu;
                 ka += dkax;
                 if (k_word1) {
-                    uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                    uint16_t cw = vram16(v, k_base + ((idx * 2u) & 0x3FFFEu));
                     if (cw & 0x8000) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                     int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
                     if (k_mode == 0) { cur_kx = cur_ky = kv; }
                     else if (k_mode == 1) cur_kx = kv;
                     else if (k_mode == 2) cur_ky = kv;
                 } else {
-                    uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                    uint32_t cd = vram32(v, k_base + ((idx * 4u) & 0x3FFFCu));
                     if (cd & 0x80000000u) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                     int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
                     if (k_mode == 0) { cur_kx = cur_ky = kv; }
@@ -818,17 +818,17 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
     for (int x = 0; x < width; x++) {
         int64_t cur_kx = kx, cur_ky = ky;
         if (k_enable) {
-            const int32_t idx = (int32_t)(ka >> 16);
+            const uint32_t idx = (uint32_t)((uint64_t)ka >> 16) & 0xFFFFu;
             ka += dkax;
             if (k_word1) {
-                uint16_t cw = vram16(v, k_base + ((uint32_t)(idx * 2) & 0x7FFFE));
+                uint16_t cw = vram16(v, k_base + ((idx * 2u) & 0x3FFFEu));
                 if (cw & 0x8000) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                 int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
                 if (k_mode == 0) { cur_kx = cur_ky = kv; }
                 else if (k_mode == 1) cur_kx = kv;
                 else if (k_mode == 2) cur_ky = kv;
             } else {
-                uint32_t cd = vram32(v, k_base + ((uint32_t)(idx * 4) & 0x7FFFC));
+                uint32_t cd = vram32(v, k_base + ((idx * 4u) & 0x3FFFCu));
                 if (cd & 0x80000000u) { cur_xsp += dxp; cur_ysp += dyp; continue; }
                 int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
                 if (k_mode == 0) { cur_kx = cur_ky = kv; }

@@ -170,12 +170,92 @@ static void raster_dda(const v1_target_t *dst, const uint8_t *vram, const v1_cmd
     const int same = (dx < 0) == (dy < 0);             /* corner pixel: (new x, old y) if dx, dy share a sign */
     int px = j->x0, py = j->y0, q = 0, ends = 0;
     if (n > 2048 * dst->scale) return;
+    const int lim_x = V1_FB_W * dst->scale, lim_y = V1_FB_H * dst->scale;
+    if ((j->x0 < 0 && j->x1 < 0) || (j->x0 >= lim_x && j->x1 >= lim_x)) return;
+    if ((j->y0 < 0 && j->y1 < 0) || (j->y0 >= lim_y && j->y1 >= lim_y)) return;
     const int64_t u_step = (c->textured && P > 0) ? (((int64_t)j->unum << 20) / P) : 0;
     int64_t u_acc = 0;
     const int64_t x_step = (n > 0) ? (((int64_t)dx << 20) / n) : 0;
     const int64_t y_step = (n > 0) ? (((int64_t)dy << 20) / n) : 0;
     int64_t x_acc = (int64_t)j->x0 << 20;
     int64_t y_acc = (int64_t)j->y0 << 20;
+
+    /* Fast path for 1x distorted sprites & polygons (mesh water splashes, 3D quads):
+     * hoists clip/mode/row_off out of the per-pixel loop and skips VRAM fetch on
+     * mesh-discarded pixels when end-code is disabled (ecd). */
+    if (dst->scale == 1 && dst->be && !dst->ne && !c->gouraud && (c->ccalc & 3) == 0 && !(c->cmd_mode & 0x8400)) {
+        const int max_x = c->sys_clip_x < (V1_FB_W - 1) ? c->sys_clip_x : (V1_FB_W - 1);
+        const int max_y = c->sys_clip_y < (V1_FB_H - 1) ? c->sys_clip_y : (V1_FB_H - 1);
+        const int mesh = (c->cmd_mode & 0x100) != 0;
+        const int textured = c->textured;
+        const int hflip = c->hflip, cw = c->w;
+        const int t = textured ? (c->vflip ? (c->h - 1 - j->t) : j->t) : 0;
+        const uint32_t row_off = (uint32_t)(t * cw);
+        const uint32_t base = c->srca, lut = c->lut;
+        const int ecd = (c->cmd_mode & 0x80) != 0, spd = (c->cmd_mode & 0x40) != 0;
+        const int cm = c->color_mode;
+        const uint16_t colr = c->colr;
+        uint8_t *const fb = dst->be;
+        for (int k = 0; k <= n; k++) {
+            const int x = (k == n) ? j->x1 : (int)(x_acc >> 20);
+            const int y = (k == n) ? j->y1 : (int)(y_acc >> 20);
+            x_acc += x_step;
+            y_acc += y_step;
+            for (int pass = (k > 0 && x != px && y != py) ? 0 : 1; pass < 2; pass++) {
+                const int ex = pass ? x : (same ? x : px), ey = pass ? y : (same ? py : y);
+                const int u_cur = (int)(u_acc >> 20);
+                u_acc += u_step;
+                const int in_bounds = ((unsigned)ex <= (unsigned)max_x && (unsigned)ey <= (unsigned)max_y);
+                const int draw_px = in_bounds && (!mesh || !((ex ^ ey) & 1));
+                if (!textured) {
+                    if (draw_px) {
+                        size_t o = ((size_t)ey * V1_FB_W + (size_t)ex) * 2u;
+                        fb[o] = (uint8_t)(colr >> 8);
+                        fb[o + 1] = (uint8_t)colr;
+                    }
+                    continue;
+                }
+                if (!draw_px && ecd) continue;
+                int u = hflip ? (cw - 1 - u_cur) : u_cur;
+                uint16_t col = 0;
+                int vis = 0;
+                if (cm <= 1) {
+                    uint8_t b = vram[(base + ((row_off + (uint32_t)u) >> 1)) & 0x7FFFFu];
+                    int pv = (u & 1) ? (b & 0xF) : (b >> 4);
+                    if (!ecd && pv == 0xF) { if (++ends >= 2) return; continue; }
+                    if (draw_px && (spd || pv)) {
+                        col = (cm == 0) ? (uint16_t)((colr & 0xFFF0) | pv) : vr16(vram, lut + (uint32_t)pv * 2u);
+                        vis = 1;
+                    }
+                } else if (cm <= 4) {
+                    uint8_t pv = vram[(base + row_off + (uint32_t)u) & 0x7FFFFu];
+                    if (!ecd && pv == 0xFF) { if (++ends >= 2) return; continue; }
+                    if (draw_px && (spd || pv)) {
+                        if (cm == 2) col = (uint16_t)((colr & 0xFFC0) | (pv & 0x3F));
+                        else if (cm == 3) col = (uint16_t)((colr & 0xFF80) | (pv & 0x7F));
+                        else col = (uint16_t)((colr & 0xFF00) | pv);
+                        vis = 1;
+                    }
+                } else {
+                    uint16_t pv = vr16(vram, base + (row_off + (uint32_t)u) * 2u);
+                    if (!ecd && pv == 0x7FFF) { if (++ends >= 2) return; continue; }
+                    if (draw_px && (spd || (pv & 0x8000))) { col = pv; vis = 1; }
+                }
+                if (vis) {
+                    size_t o = ((size_t)ey * V1_FB_W + (size_t)ex) * 2u;
+                    fb[o] = (uint8_t)(col >> 8);
+                    fb[o + 1] = (uint8_t)col;
+                }
+            }
+            px = x;
+            py = y;
+        }
+        return;
+    }
+    int32_t gr0 = (j->g0 & 0x1F) << 16, gg0 = ((j->g0 >> 5) & 0x1F) << 16, gb0 = ((j->g0 >> 10) & 0x1F) << 16;
+    int32_t gr_s = (c->gouraud && n > 0) ? ((((j->g1 & 0x1F) - (j->g0 & 0x1F)) << 16) / n) : 0;
+    int32_t gg_s = (c->gouraud && n > 0) ? (((((j->g1 >> 5) & 0x1F) - ((j->g0 >> 5) & 0x1F)) << 16) / n) : 0;
+    int32_t gb_s = (c->gouraud && n > 0) ? (((((j->g1 >> 10) & 0x1F) - ((j->g0 >> 10) & 0x1F)) << 16) / n) : 0;
     for (int k = 0; k <= n; k++) {
         const int x = (k == n) ? j->x1 : (int)(x_acc >> 20);
         const int y = (k == n) ? j->y1 : (int)(y_acc >> 20);
@@ -192,7 +272,16 @@ static void raster_dda(const v1_target_t *dst, const uint8_t *vram, const v1_cmd
             }
             u_acc += u_step;
             q++;
-            if (vis) plot(dst, c, ex, ey, col, c->gouraud ? lerp_rgb(j->g0, j->g1, kk, n) : 0);
+            if (vis) {
+                uint16_t gv = 0;
+                if (c->gouraud) {
+                    int r = (gr0 + gr_s * kk) >> 16;
+                    int g = (gg0 + gg_s * kk) >> 16;
+                    int b = (gb0 + gb_s * kk) >> 16;
+                    gv = (uint16_t)((b << 10) | (g << 5) | r);
+                }
+                plot(dst, c, ex, ey, col, gv);
+            }
         }
         px = x;
         py = y;
@@ -209,6 +298,60 @@ void v1_raster_job(const v1_target_t *dst, const uint8_t *vram, const v1_cmd_t *
     const int sx = dx < 0 ? -1 : 1, sy = dy < 0 ? -1 : 1;
     int x = j->x0, y = j->y0, err = 0, ends = 0;
     if (n > 2048 * dst->scale) return;                  /* degenerate / off-screen garbage */
+    /* Fast path: horizontal 1x textured sprite scanline (no user clip, no MSB-only, no gouraud, ccalc==0). */
+    if (dy == 0 && dst->scale == 1 && !c->gouraud && (c->ccalc & 3) == 0 && !(c->cmd_mode & 0x8400) && c->textured && dst->be && !dst->ne) {
+        const int max_y = c->sys_clip_y < (V1_FB_H - 1) ? c->sys_clip_y : (V1_FB_H - 1);
+        if (y < 0 || y > max_y) return;
+        const int max_x = c->sys_clip_x < (V1_FB_W - 1) ? c->sys_clip_x : (V1_FB_W - 1);
+        if ((j->x0 < 0 && j->x1 < 0) || (j->x0 > max_x && j->x1 > max_x)) return;
+        const int64_t u_denom = (int64_t)n + (int64_t)(j->uplus & 1);
+        const int64_t u_step = (u_denom > 0) ? (((int64_t)j->unum << 20) / u_denom) : 0;
+        int64_t u_acc = 0;
+        const int t = c->vflip ? (c->h - 1 - j->t) : j->t;
+        const int hflip = c->hflip, cw = c->w;
+        const int ecd = (c->cmd_mode & 0x80) != 0, spd = (c->cmd_mode & 0x40) != 0;
+        const int mesh = (c->cmd_mode & 0x100) != 0;
+        const uint32_t row_off = (uint32_t)(t * cw);
+        const uint32_t base = c->srca;
+        uint8_t *const fb_row = dst->be + (size_t)y * (V1_FB_W * 2);
+        const int cm = c->color_mode;
+        const uint16_t colr = c->colr;
+        const uint32_t lut = c->lut;
+        for (int i = 0; i <= n; i++, x += sx) {
+            int u = (int)(u_acc >> 20);
+            u_acc += u_step;
+            if (hflip) u = cw - 1 - u;
+            uint16_t col = 0;
+            int vis = 0;
+            if (cm <= 1) {
+                uint8_t b = vram[(base + ((row_off + (uint32_t)u) >> 1)) & 0x7FFFFu];
+                int px = (u & 1) ? (b & 0xF) : (b >> 4);
+                if (!ecd && px == 0xF) { if (++ends >= 2) return; continue; }
+                if (spd || px) {
+                    col = (cm == 0) ? (uint16_t)((colr & 0xFFF0) | px) : vr16(vram, lut + (uint32_t)px * 2);
+                    vis = 1;
+                }
+            } else if (cm <= 4) {
+                uint8_t px = vram[(base + row_off + (uint32_t)u) & 0x7FFFFu];
+                if (!ecd && px == 0xFF) { if (++ends >= 2) return; continue; }
+                if (spd || px) {
+                    if (cm == 2) col = (uint16_t)((colr & 0xFFC0) | (px & 0x3F));
+                    else if (cm == 3) col = (uint16_t)((colr & 0xFF80) | (px & 0x7F));
+                    else col = (uint16_t)((colr & 0xFF00) | px);
+                    vis = 1;
+                }
+            } else {
+                uint16_t px = vr16(vram, base + (row_off + (uint32_t)u) * 2u);
+                if (!ecd && px == 0x7FFF) { if (++ends >= 2) return; continue; }
+                if (spd || (px & 0x8000)) { col = px; vis = 1; }
+            }
+            if (vis && (unsigned)x <= (unsigned)max_x && (!mesh || !((x ^ y) & 1))) {
+                fb_row[x * 2] = (uint8_t)(col >> 8);
+                fb_row[x * 2 + 1] = (uint8_t)col;
+            }
+        }
+        return;
+    }
     const int64_t u_denom = (int64_t)n + (int64_t)(j->uplus & 1);
     const int64_t u_step = (c->textured && u_denom > 0) ? (((int64_t)j->unum << 20) / u_denom) : 0;
     int64_t u_acc = 0;
