@@ -785,14 +785,31 @@ int main(int argc, char** argv) {
             audio_fade_in = true;
             return;
         }
-        // Smooth critically-damped PI dynamic rate control: absorbs 59.94/60 Hz display
-        // mismatch (±1–5% in normal play) and sustained FPS dips down to 45 FPS without underruns.
+        // Deadband PI dynamic rate control:
+        // - Inside the healthy 58..122 ms post-put queue window (normal 60 FPS play), relax smoothly
+        //   to exact 1.000x pitch & 60.0 FPS so audio never drags slow on fast hosts.
+        // - Below 58 ms (sustained FPS dip 45-58 FPS), smoothly slow down (down to 0.72x) to prevent underruns.
+        // - Above 122 ms, gently speed up (up to 1.05x) to keep audio latency tight.
         if (!benchmark) {
-            const double alpha = (q < (int)audio_q_ema) ? 0.20 : 0.12;
-            audio_q_ema += alpha * ((double)q - audio_q_ema);
-            const double err = (audio_q_ema - (double)kAudioCenter) / (double)kAudioCenter;
-            audio_rate_int = std::clamp(audio_rate_int + err * 0.0025, -0.28, 0.05);
-            double want = std::clamp(1.0 + err * 0.12 + audio_rate_int, 0.72, 1.05);
+            constexpr double kAudioLow  = (double)(kBytesPerSec * 58 / 1000);
+            constexpr double kAudioHigh = (double)(kBytesPerSec * 122 / 1000);
+            const double q_eff = (double)(q + n * 4);
+            const double alpha = (q_eff < audio_q_ema) ? 0.22 : 0.14;
+            audio_q_ema += alpha * (q_eff - audio_q_ema);
+            double want = 1.0;
+            if (audio_q_ema < kAudioLow) {
+                const double err = (audio_q_ema - kAudioLow) / kAudioLow;  // -1..0
+                audio_rate_int = std::clamp(audio_rate_int + err * 0.004, -0.28, 0.05);
+                want = std::clamp(1.0 + err * 0.18 + audio_rate_int, 0.72, 1.00);
+            } else if (audio_q_ema > kAudioHigh) {
+                const double err = (audio_q_ema - kAudioHigh) / kAudioLow; // > 0
+                audio_rate_int = std::clamp(audio_rate_int + err * 0.003, -0.28, 0.05);
+                want = std::clamp(1.0 + err * 0.08 + audio_rate_int, 1.00, 1.05);
+            } else {
+                audio_rate_int *= 0.96;
+                if (std::fabs(audio_rate_int) < 0.0005) audio_rate_int = 0.0;
+                want = 1.0 + audio_rate_int;
+            }
             const double max_step = (q < kAudioCenter / 3) ? 0.010 : 0.003;
             audio_ratio = std::clamp(want, audio_ratio - max_step, audio_ratio + max_step);
             SDL_SetAudioStreamFrequencyRatio(audio, (float)audio_ratio);

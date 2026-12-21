@@ -137,10 +137,13 @@ void vlog_compose(saturn_t *s)
     vlog_v2_t *p = &l->v2[l->nv2++];
     memcpy(p->vram, v->vram, sizeof p->vram);
     memcpy(p->cram, v->cram, sizeof p->cram);
-    p->width = v->disp_width > 352 ? v->disp_width / 2 : v->disp_width;
-    p->height = v->disp_lines;
+    const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
+    p->width = v->disp_width;
+    p->height = dd_interlace ? (v->disp_lines * 2) : v->disp_lines;
     p->disp_width = v->disp_width;
-    for (int y = 0; y < p->height && y < 256; y++)
+    p->dd_interlace = dd_interlace;
+    p->reg_lines = v->disp_lines < 256 ? v->disp_lines : 256;
+    for (int y = 0; y < p->reg_lines; y++)
         memcpy(p->regs[y], v->line_regs_valid[y] ? v->line_regs[y] : v->regs, sizeof p->regs[y]);
     p->display_fb = s->vdp1.draw_fb ^ 1;
     p->eight = (s->vdp1.tvmr & 1) != 0;

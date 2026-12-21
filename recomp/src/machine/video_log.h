@@ -30,8 +30,10 @@ typedef struct {
     uint8_t vram[0x80000];
     uint8_t cram[0x1000];
     uint16_t regs[256][0x90];       /* registers each line was drawn with */
-    int width, height;              /* picture size (lo-res units) */
+    int width, height;              /* picture size (actual VDP2 output pixels: 320/352/640/704 x 224/240/448/480) */
     int disp_width;                 /* TVMD width (window coordinates are hi-res above 352) */
+    int dd_interlace;               /* double-density interlace (TVMD bits 7:6 == 3) */
+    int reg_lines;                  /* number of valid rows in regs[] (<= 256) */
     int display_fb;                 /* VDP1 framebuffer shown */
     int eight;                      /* VDP1 8-bit framebuffer mode (TVMR bit 0) */
     const uint32_t *frame;          /* the 1x picture of this compose (valid until the next) */

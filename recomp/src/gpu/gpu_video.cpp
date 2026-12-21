@@ -262,7 +262,7 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
     const uint32_t sz_vram = (uint32_t)log->nvram * kVram, sz_cmds = log->ncmd * (uint32_t)sizeof(v1_cmd_t);
     const uint32_t sz_jobs = (uint32_t)(jobs_cpu_.size() * sizeof(v1_job_t)), sz_tiles = (uint32_t)(tiles_cpu_.size() * 4);
     const uint32_t sz_tj = (uint32_t)(tilejobs_cpu_.size() * 4), sz_px = log->npx * 4u;
-    const uint32_t sz_regs = v2 ? (uint32_t)(v2->height * 0x90 * 2) : 0;
+    const uint32_t sz_regs = v2 ? (uint32_t)(v2->reg_lines * 0x90 * 2) : 0;
     const uint32_t sz_v2 = v2 ? kVram + 0x1000 + sz_regs : 0;
     const uint32_t total = sz_vram + sz_cmds + sz_jobs + sz_tiles + sz_tj + sz_px + sz_v2;
     if (!ensure(vram1_, sz_vram, kRO) || !ensure(cmds_, sz_cmds, kRO) || !ensure(jobs_, sz_jobs, kRO) ||
@@ -380,8 +380,8 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
             SDL_BindGPUComputePipeline(pass, p_compose_);
             SDL_GPUBuffer* ro[4] = {v2vram_.b, cram_.b, regs_.b, fb_[v2->display_fb & 1].b};
             SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 4);
-            struct { int32_t width, height, scale, disp_width, eight, fmv, p0, p1; } u{
-                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, 0, 0};
+            struct { int32_t width, height, scale, disp_width, eight, fmv, dd_interlace, p1; } u{
+                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, v2->dd_interlace, 0};
             SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
             SDL_DispatchGPUCompute(pass, groups((uint32_t)out_w_, 16), groups((uint32_t)out_h_, 16), 1);
             SDL_EndGPUComputePass(pass);

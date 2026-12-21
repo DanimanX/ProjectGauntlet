@@ -400,8 +400,8 @@ static int render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, int
             if (scrctl & 4) entry++;
             if (scrctl & 8) entry++;
             uint32_t a = lsta + (uint32_t)(y / interval) * entry * 4;
-            if (scrctl & 2) { sx = (int64_t)((vram32(v, a) >> 8) & 0x7FFFF) << 8; a += 4; }
-            if (scrctl & 4) { sy = (int64_t)((vram32(v, a) >> 8) & 0x7FFFF) << 8; a += 4; line_y = 1; }
+            if (scrctl & 2) { sx += (int64_t)((vram32(v, a) >> 8) & 0x7FFFF) << 8; a += 4; }
+            if (scrctl & 4) { sy += (int64_t)((vram32(v, a) >> 8) & 0x7FFFF) << 8; a += 4; line_y = 1; }
             if (scrctl & 8) { dx = (int64_t)((vram32(v, a) >> 8) & 0x7FF) << 8; if (!dx) dx = 0x10000; }
         }
         if (!line_y) sy += (int64_t)y * dy;

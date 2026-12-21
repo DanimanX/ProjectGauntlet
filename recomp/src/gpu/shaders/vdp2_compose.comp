@@ -17,7 +17,7 @@ layout(std430, set = 0, binding = 3) readonly buffer Fb1 { uint FB1[]; };     //
 layout(set = 1, binding = 0, rgba8) uniform writeonly image2D OUT;
 layout(std140, set = 2, binding = 0) uniform P {
     int width, height, scale, disp_width;
-    int eight, fmv_smooth, pad0, pad1;
+    int eight, fmv_smooth, dd_interlace, pad1;
 };
 
 const int L_NBG0 = 0, L_NBG1 = 1, L_NBG2 = 2, L_NBG3 = 3, L_RBG0 = 4, L_SPR = 5;
@@ -28,7 +28,8 @@ int fx, fy;                 // sub-pixel position (0 .. N-1)
 // ------------------------------------------------------------------ memory
 
 uint REG(uint off) {
-    uint i = uint(line_y) * 0x90u + (off >> 1);
+    uint ry = uint(dd_interlace != 0 ? (line_y >> 1) : line_y);
+    uint i = min(ry, 255u) * 0x90u + (off >> 1);
     uint w = REGS[i >> 1];
     return (i & 1u) != 0u ? (w >> 16) : (w & 0xFFFFu);
 }
@@ -319,8 +320,8 @@ bool nbg_dot(int n, int x, out Px o) {
             if ((scrctl & 4u) != 0u) entry++;
             if ((scrctl & 8u) != 0u) entry++;
             uint a = lsta + uint(y / interval) * entry * 4u;
-            if ((scrctl & 2u) != 0u) { sx = int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; }
-            if ((scrctl & 4u) != 0u) { sy = int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; liney = true; }
+            if ((scrctl & 2u) != 0u) { sx += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; }
+            if ((scrctl & 4u) != 0u) { sy += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; liney = true; }
             if ((scrctl & 8u) != 0u) { dx = int(((vram32(a) >> 8) & 0x7FFu) << 8); if (dx == 0) dx = 0x10000; }
         }
         if (!liney) sy += y * dy + (fy * dy) / N;
@@ -344,18 +345,21 @@ bool nbg_dot(int n, int x, out Px o) {
 bool sprite_dot(int x, int X, int Y, out Px o) {
     o = Px(0u, 0u, 0u, 0u, 0u, 0u);
     int y = line_y;
-    if (y >= 256) return false;
+    int src_y = dd_interlace != 0 ? (y >> 1) : y;
+    if (src_y >= 256) return false;
     uint spctl = REG(0xE0u);
     int type = int(spctl & 0xFu), clmd = int((spctl >> 5) & 1u);
     uint caos = (REG(0xE6u) >> 4) & 7u;
     int ccen = int((REG(0xECu) >> 6) & 1u);
     int cccs = int((spctl >> 12) & 3u), ccn = int((spctl >> 8) & 7u);
     uint pitch = uint(512 * N);
+    int fb_Y = dd_interlace != 0 ? (Y >> 1) : Y;
+    int fb_X = (eight == 0 && width > 512) ? (X >> 1) : X;
     uint pix, word = 0u;
     if (eight != 0) {
-        uint w = FB1[uint(Y) * pitch + uint(X >> 1)];
-        pix = (X & 1) != 0 ? (w & 0xFFu) : ((w >> 8) & 0xFFu);
-    } else { word = FB1[uint(Y) * pitch + uint(X)]; pix = word & 0xFFFFu; }
+        uint w = FB1[uint(fb_Y) * pitch + uint(fb_X >> 1)];
+        pix = (fb_X & 1) != 0 ? (w & 0xFFu) : ((w >> 8) & 0xFFu);
+    } else { word = FB1[uint(fb_Y) * pitch + uint(fb_X)]; pix = word & 0xFFFFu; }
     if (pix == 0u) return false;
     if (window_masked(L_SPR, x, y)) return false;
     int pr = 0, cc = 0;

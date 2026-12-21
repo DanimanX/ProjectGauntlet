@@ -1,9 +1,15 @@
 # ProjectGauntlet — TODO & Goals
 
-## Active Goals (Next Milestone — v0.0.7)
+## Active Goals (Next Milestone — v0.0.8)
 - Test & benchmark the Nintendo Switch `.nro` (`Turbo Switch Vulkan` / Mesa 26.2.3 NVK) on real Switch hardware (handheld 720p & docked 1080p) and explore direct Vulkan compute VDP1/VDP2 backend on Switch.
 - Profile Stage 2–7 bosses/sub-bosses end-to-end on RG34XX @ 1.704 GHz and TrimUI Smart Pro @ 2.0 GHz.
 - Expand gradual SHC 5.0r32 matching decompilation overrides in `recomp/src/machine/decomp_bridge.c`.
+
+## Completed in v0.0.7
+- [x] **VDP2 Hi-Res GPU, Line Scroll Hardware Accuracy & Exact 60 FPS Audio Pacing** ([recomp/src/machine/vdp2.c](recomp/src/machine/vdp2.c), [recomp/src/gpu/shaders/vdp2_compose.comp](recomp/src/gpu/shaders/vdp2_compose.comp), [recomp/src/machine/video_log.c](recomp/src/machine/video_log.c), [recomp/src/gpu/gpu_video.cpp](recomp/src/gpu/gpu_video.cpp), [recomp/src/host/main.cpp](recomp/src/host/main.cpp)):
+  - Added full `704×240` and `704×480` double-density interlace (`dd_interlace`) support to `video_log`, `GpuVideo`, and `vdp2_compose.comp`, fixing top-left quadrant cropping on title and Course Select screens under Vulkan/Metal GPU video.
+  - Fixed VDP2 Line Scroll Table (`LSTA`) hardware semantics in both software (`vdp2.c`) and GPU (`vdp2_compose.comp`) to add (`+=`) `LSTA` `sx`/`sy` offsets to base `SCXIN`/`SCYIN` scroll registers instead of overwriting them, eliminating the Stage 1 ("No Blue") intro sky/caustic band tearing glitch.
+  - Updated PI audio rate control in `main.cpp` to measure effective post-put queue depth with a healthy `58–122 ms` deadband that relaxes smoothly to exact `1.000×` pitch and `60.0 FPS` (`due=1.00`, `0 underruns`, `0 dropped frames`), engaging slow-down resampling only on genuine `< 58 ms` starvation.
 
 ## Completed in v0.0.6
 - [x] **Live M2 Telemetry Fixes & Updated README Showcase Assets** ([recomp/src/host/main.cpp](recomp/src/host/main.cpp), [recomp/src/host/telemetry.h](recomp/src/host/telemetry.h), [recomp/src/host/bezel.cpp](recomp/src/host/bezel.cpp), [recomp/src/host/menu.cpp](recomp/src/host/menu.cpp), [README.md](README.md)):
