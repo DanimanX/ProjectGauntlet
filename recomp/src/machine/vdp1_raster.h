@@ -76,6 +76,10 @@ int v1_cmd_jobs(const v1_cmd_t *c, uint16_t cmd_index, int scale, v1_job_t *out,
 /* Draws one job: vram is the VDP1 VRAM (512 KB) the command saw. */
 void v1_raster_job(const v1_target_t *dst, const uint8_t *vram, const v1_cmd_t *c, const v1_job_t *j);
 
+/* Fast 1x command rasterizer into big-endian VDP1 framebuffer, clipped to [band_y0, band_y1]
+ * (inclusive). Bit-identical to v1_cmd_jobs(..., scale=1) + v1_raster_job(). */
+void v1_draw_cmd_1x(uint8_t *fb_be, const uint8_t *vram, const v1_cmd_t *c, int band_y0, int band_y1);
+
 /* Fills an erase rectangle given in 1x framebuffer units (x1 exclusive, y1 inclusive). */
 void v1_erase(const v1_target_t *dst, int x0, int y0, int x1, int y1, uint16_t value);
 

@@ -23,7 +23,6 @@ typedef struct {
     uint8_t cc;                 /* colour calculation enabled for this pixel */
     uint8_t ratio;              /* 0..31 */
     uint8_t shadow;             /* sprite shadow pixel */
-    uint8_t msb;                /* colour data MSB (for special functions) */
 } px_t;
 
 void vdp2_reset(saturn_t *s)
@@ -35,6 +34,7 @@ void vdp2_reset(saturn_t *s)
     memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
     v->vram_dirty = ~0ULL;
     v->line_regs_used = 0;
+    v->cram_dirty = 1;
     v->disp_lines = 224;
     v->disp_width = 320;
     v->frame_w = 320;
@@ -81,6 +81,7 @@ void vdp2_reg_write(saturn_t *s, uint32_t off, uint16_t val)
         }
         v->regs[off >> 1] = val;
         if (off == 0x000) update_mode(v);
+        if (off == 0x00E) v->cram_dirty = 1;
     }
 }
 
@@ -332,7 +333,6 @@ static inline int nbg_cell_dot(const vdp2_t *v, const uint16_t *r, const nbg_cfg
     int prio = c->prio;
     if (sfprmd == 1) prio = (prio & ~1) | sprio;
     out->prio = (uint8_t)prio;
-    out->msb = msb;
     int sfccmd = (REG(r, 0xEE) >> (2 * c->layer)) & 3;
     out->cc = (uint8_t)(sfccmd == 1 ? scc : sfccmd == 3 ? msb : 1);
     return 1;
@@ -370,17 +370,16 @@ static int nbg_bitmap_dot(const vdp2_t *v, const uint16_t *r, const nbg_cfg_t *c
     int prio = c->prio;
     if (sfprmd == 1) prio = (prio & ~1) | c->bm_sprio;
     out->prio = (uint8_t)prio;
-    out->msb = msb;
     int sfccmd = (REG(r, 0xEE) >> (2 * c->layer)) & 3;
     out->cc = (uint8_t)(sfccmd == 1 ? c->bm_scc : sfccmd == 3 ? msb : 1);
     return 1;
 }
 
-static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, int width, px_t *out)
+static int render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, int width, px_t *out)
 {
     nbg_cfg_t c;
     nbg_config(r, n, &c);
-    if (!c.enabled || !c.prio) return;
+    if (!c.enabled || !c.prio) return 0;
     int64_t sx, sy, dx = 0x10000, dy = 0x10000;
     int line_y = 0;                                     /* vertical line scroll gives the row directly */
     if (n < 2) {
@@ -442,6 +441,8 @@ static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, in
         const uint8_t *const vram = v->vram;
         const int transp_off = c.transparent_off;
 
+        memset(out, 0, (size_t)width * sizeof(px_t));
+        int has_px = 0;
         uint32_t px = (uint32_t)(cur_sx >> 16);
         int x = 0;
         while (x < width) {
@@ -486,6 +487,30 @@ static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, in
             uint32_t dx_start = x_in_page & cmask;
             int span = (int)(cmask + 1u - dx_start);
             if (x + span > width) span = width - x;
+            /* Fast skip completely transparent 8px/16px tile rows (huge win on HUD NBG3 & sparse clouds). */
+            if (!transp_off && !c.charsize) {
+                if (c.colors == 0) {
+                    uint32_t row4;
+                    memcpy(&row4, vram + ((ca_base + (dy7 << 2)) & 0x7FFFCu), 4);
+                    if (row4 == 0) { x += span; px += (uint32_t)span; continue; }
+                } else {
+                    uint64_t row8;
+                    memcpy(&row8, vram + ((ca_base + (dy7 << 3)) & 0x7FFF8u), 8);
+                    if (row8 == 0) { x += span; px += (uint32_t)span; continue; }
+                }
+            } else if (!transp_off && c.charsize) {
+                if (c.colors == 0) {
+                    uint32_t r0, r1;
+                    memcpy(&r0, vram + ((ca_base + (dy7 << 2)) & 0x7FFFCu), 4);
+                    memcpy(&r1, vram + ((ca_base + cell_bytes + (dy7 << 2)) & 0x7FFFCu), 4);
+                    if ((r0 | r1) == 0) { x += span; px += (uint32_t)span; continue; }
+                } else {
+                    uint64_t r0, r1;
+                    memcpy(&r0, vram + ((ca_base + (dy7 << 3)) & 0x7FFF8u), 8);
+                    memcpy(&r1, vram + ((ca_base + cell_bytes + (dy7 << 3)) & 0x7FFF8u), 8);
+                    if ((r0 | r1) == 0) { x += span; px += (uint32_t)span; continue; }
+                }
+            }
             for (int i = 0; i < span; i++) {
                 uint32_t dx_cur = dx_start + (uint32_t)i;
                 if (hf) dx_cur = cmask - dx_cur;
@@ -503,16 +528,18 @@ static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, in
                     uint8_t msb = (uint8_t)(e >> 31);
                     out[x + i].rgb = e & 0x00FFFFFFu;
                     out[x + i].prio = prio_val;
-                    out[x + i].msb = msb;
                     out[x + i].cc = (uint8_t)(sfccmd == 1 ? scc : sfccmd == 3 ? msb : 1);
+                    has_px = 1;
                 }
             }
             x += span;
             px += (uint32_t)span;
         }
-        return;
+        return has_px;
     }
 
+    memset(out, 0, (size_t)width * sizeof(px_t));
+    int has_px = 0;
     nbg_tcache_t tc = {0};
     for (int x = 0; x < width; x++) {
         uint32_t px = (uint32_t)(cur_sx >> 16);
@@ -522,12 +549,14 @@ static void render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, in
         if (!ok) continue;
         if (win_en && window_masked(v, r, n, x, y)) continue;
         out[x] = p;
+        has_px = 1;
     }
+    return has_px;
 }
 
 /* ------------------------------------------------------------ sprites */
 
-static void render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int width, px_t *out)
+static int render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int width, px_t *out)
 {
     const vdp2_t *v = &s->vdp2;
     const vdp1_t *v1 = &s->vdp1;
@@ -541,8 +570,83 @@ static void render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int 
     const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
     const int sy_div = dd_interlace ? 1 : 0;
     const int src_y = y >> sy_div;
-    if (src_y >= 256) return;
+    if (src_y >= 256) return 0;
     const int win_en = window_enabled(r, L_SPR);
+    uint8_t spr_prio[8], spr_ratio[8];
+    for (int i = 0; i < 8; i++) {
+        spr_prio[i] = (uint8_t)((REG(r, 0xF0 + (i >> 1) * 2) >> ((i & 1) * 8)) & 7);
+        spr_ratio[i] = (uint8_t)((REG(r, 0x100 + (i >> 1) * 2) >> ((i & 1) * 8)) & 0x1F);
+    }
+    const uint32_t caos_base = (uint32_t)caos << 8;
+    const uint32_t cram_mask = g_cram_mask;
+    const uint32_t *const clut = g_cram_lut;
+
+    /* Fast path: 16-bit VDP1 FB, standard width <= 512, no window, mixed RGB+palette (clmd=1). */
+    if (!eight && width <= 512 && !win_en && clmd) {
+        const uint8_t *row = fb + (size_t)src_y * 1024u;
+        const uint8_t rgb_prio = spr_prio[0];
+        const uint8_t rgb_ratio = spr_ratio[0];
+        const uint8_t rgb_cc = (uint8_t)(ccen && (cccs == 0 ? rgb_prio <= ccn : cccs == 1 ? rgb_prio == ccn : cccs == 2 ? rgb_prio >= ccn : 1));
+        int has_px = 0;
+        for (int x = 0; x < width; ) {
+            /* Skip 4 transparent pixels (8 zero bytes) at a time. */
+            if (((x & 3) == 0) && x + 4 <= width) {
+                uint64_t blk;
+                memcpy(&blk, row + (size_t)x * 2u, 8);
+                if (blk == 0) { x += 4; continue; }
+            }
+            uint16_t pix = (uint16_t)(row[x * 2] << 8 | row[x * 2 + 1]);
+            if (!pix) { x++; continue; }
+            if (pix & 0x8000) {
+                if (rgb_prio) {
+                    if (!has_px) { memset(out, 0, (size_t)width * sizeof(px_t)); has_px = 1; }
+                    out[x].rgb = rgb555(pix);
+                    out[x].prio = rgb_prio;
+                    out[x].ratio = rgb_ratio;
+                    out[x].cc = rgb_cc;
+                }
+                x++;
+                continue;
+            }
+            int pr = 0, cc = 0, sd = 0;
+            uint32_t dc;
+            switch (type) {
+            case 0: pr = (pix >> 14) & 3; cc = (pix >> 11) & 7; dc = pix & 0x7FF; break;
+            case 1: pr = (pix >> 13) & 7; cc = (pix >> 11) & 3; dc = pix & 0x7FF; break;
+            case 2: sd = pix >> 15; pr = (pix >> 14) & 1; cc = (pix >> 11) & 7; dc = pix & 0x7FF; break;
+            case 3: sd = pix >> 15; pr = (pix >> 13) & 3; cc = (pix >> 11) & 3; dc = pix & 0x7FF; break;
+            case 4: sd = pix >> 15; pr = (pix >> 13) & 3; cc = (pix >> 10) & 7; dc = pix & 0x3FF; break;
+            case 5: sd = pix >> 15; pr = (pix >> 12) & 7; cc = (pix >> 11) & 1; dc = pix & 0x7FF; break;
+            case 6: sd = pix >> 15; pr = (pix >> 12) & 7; cc = (pix >> 10) & 3; dc = pix & 0x3FF; break;
+            case 7: sd = pix >> 15; pr = (pix >> 12) & 7; cc = (pix >> 9) & 7; dc = pix & 0x1FF; break;
+            case 8: pr = (pix >> 7) & 1; dc = pix & 0x7F; break;
+            case 9: pr = (pix >> 7) & 1; cc = (pix >> 6) & 1; dc = pix & 0x3F; break;
+            case 10: pr = (pix >> 6) & 3; dc = pix & 0x3F; break;
+            case 11: cc = (pix >> 6) & 3; dc = pix & 0x3F; break;
+            case 12: pr = (pix >> 7) & 1; dc = pix & 0xFF; break;
+            case 13: pr = (pix >> 7) & 1; cc = (pix >> 6) & 1; dc = pix & 0xFF; break;
+            case 14: pr = (pix >> 6) & 3; dc = pix & 0xFF; break;
+            default: cc = (pix >> 6) & 3; dc = pix & 0xFF; break;
+            }
+            uint8_t sh = (uint8_t)(sd && (dc == 0x7FE || dc == 0x3FE || dc == 0x1FE));
+            if (!dc && !sh) { x++; continue; }
+            uint8_t prio = spr_prio[pr];
+            if (!prio) { x++; continue; }
+            uint32_t e = clut[(dc + caos_base) & cram_mask];
+            uint8_t msb = (uint8_t)(e >> 31);
+            int cc_ok = cccs == 0 ? prio <= ccn : cccs == 1 ? prio == ccn : cccs == 2 ? prio >= ccn : msb;
+            if (!has_px) { memset(out, 0, (size_t)width * sizeof(px_t)); has_px = 1; }
+            out[x].rgb = e & 0x00FFFFFFu;
+            out[x].prio = prio;
+            out[x].ratio = spr_ratio[cc];
+            out[x].shadow = sh;
+            out[x].cc = (uint8_t)(ccen && cc_ok);
+            x++;
+        }
+        return has_px;
+    }
+
+    int has_px = 0;
     for (int x = 0; x < width; x++) {
         uint16_t pix;
         if (eight) pix = fb[src_y * 1024 + x];
@@ -553,11 +657,12 @@ static void render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int 
         if (!pix) continue;
         if (win_en && window_masked(v, r, L_SPR, x, y)) continue;
         px_t p = {0};
+        uint8_t p_msb = 0;
         int pr = 0, cc = 0;
         uint32_t dc;
         if (!eight && clmd && (pix & 0x8000)) {         /* RGB sprite pixel */
             p.rgb = rgb555(pix);
-            p.msb = 1;
+            p_msb = 1;
             pr = 0;
             dc = 0;
             cc = 0;
@@ -583,30 +688,32 @@ static void render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int 
             }
             if (sd && (dc == 0x7FE || dc == 0x3FE || dc == 0x1FE)) { p.shadow = 1; }
             if (!dc && !p.shadow) continue;
-            p.rgb = cram_color(v, r, dc + ((uint32_t)caos << 8), &p.msb);
+            p.rgb = cram_color(v, r, dc + ((uint32_t)caos << 8), &p_msb);
         }
-        p.prio = (uint8_t)((REG(r, 0xF0 + (pr >> 1) * 2) >> ((pr & 1) * 8)) & 7);
+        p.prio = spr_prio[pr];
         if (!p.prio) continue;
-        p.ratio = (uint8_t)((REG(r, 0x100 + (cc >> 1) * 2) >> ((cc & 1) * 8)) & 0x1F);
+        p.ratio = spr_ratio[cc];
         int cc_ok = 0;
         switch (cccs) {
         case 0: cc_ok = p.prio <= ccn; break;
         case 1: cc_ok = p.prio == ccn; break;
         case 2: cc_ok = p.prio >= ccn; break;
-        default: cc_ok = p.msb; break;
+        default: cc_ok = p_msb; break;
         }
         p.cc = (uint8_t)(ccen && cc_ok);
+        if (!has_px) { memset(out, 0, (size_t)width * sizeof(px_t)); has_px = 1; }
         out[x] = p;
     }
+    return has_px;
 }
 
 /* -------------------------------------------------------------- RBG0 */
 
-static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int width, px_t *out)
+static int render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int width, px_t *out)
 {
-    if (!(REG(r, 0x20) & 0x10)) return;
+    if (!(REG(r, 0x20) & 0x10)) return 0;
     int prio = REG(r, 0xFC) & 7;
-    if (!prio) return;
+    if (!prio) return 0;
     /* Sega Saturn VDP2 rotation parameter table A:
      *   Xst/Yst/Zst, dXst/dYst, dX/dY, Mx/My, KAst/dKAst/dKAx are signed 13.16 (or 11.16)
      *   fixed-point (1.0 == 0x10000); A..F and kx/ky are signed 6.16 fixed-point.
@@ -704,14 +811,14 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
                 const uint32_t idx = (uint32_t)((uint64_t)ka >> 16) & 0xFFFFu;
                 if (k_word1) {
                     uint16_t cw = vram16(v, k_base + ((idx * 2u) & 0x3FFFEu));
-                    if (cw & 0x8000) return;
+                    if (cw & 0x8000) return 0;
                     int64_t kv = (int64_t)((int32_t)(int16_t)(cw << 1) >> 1) << 6;
                     if (k_mode == 0) { lkx = lky = kv; }
                     else if (k_mode == 1) lkx = kv;
                     else if (k_mode == 2) lky = kv;
                 } else {
                     uint32_t cd = vram32(v, k_base + ((idx * 4u) & 0x3FFFCu));
-                    if (cd & 0x80000000u) return;
+                    if (cd & 0x80000000u) return 0;
                     int64_t kv = (int64_t)(int32_t)(cd << 8) >> 8;
                     if (k_mode == 0) { lkx = lky = kv; }
                     else if (k_mode == 1) lkx = kv;
@@ -724,6 +831,8 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
             dfy = (lky * dyp) >> 16;
         }
 
+        memset(out, 0, (size_t)width * sizeof(px_t));
+        int has_px = 0;
         for (int x = 0; x < width; x++) {
             uint32_t px, py;
             if (line_const_k) {
@@ -807,13 +916,15 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
                 uint8_t msb = (uint8_t)(e >> 31);
                 out[x].rgb = e & 0x00FFFFFFu;
                 out[x].prio = prio_val;
-                out[x].msb = msb;
                 out[x].cc = (uint8_t)(sfccmd == 1 ? scc : sfccmd == 3 ? msb : 1);
+                has_px = 1;
             }
         }
-        return;
+        return has_px;
     }
 
+    memset(out, 0, (size_t)width * sizeof(px_t));
+    int has_px = 0;
     nbg_tcache_t tc = {0};
     for (int x = 0; x < width; x++) {
         int64_t cur_kx = kx, cur_ky = ky;
@@ -845,21 +956,29 @@ static void render_rbg0_line(const vdp2_t *v, const uint16_t *r, int y, int widt
         int ok = c.bitmap ? nbg_bitmap_dot(v, r, &c, px, py, &p) : nbg_cell_dot(v, r, &c, px, py, &p, &tc);
         if (!ok || (win_en && window_masked(v, r, L_RBG0, x, y))) continue;
         out[x] = p;
+        has_px = 1;
     }
+    return has_px;
 }
 
 /* ------------------------------------------------------------ compose */
 
-static uint32_t blend(uint32_t top, uint32_t under, int ratio, int add)
+static inline uint32_t blend(uint32_t top, uint32_t under, int ratio, int add)
 {
-    uint32_t out = 0;
-    for (int sh = 0; sh <= 16; sh += 8) {
-        int a = (int)((top >> sh) & 0xFF), b = (int)((under >> sh) & 0xFF), c;
-        if (add) { c = a + b; if (c > 255) c = 255; }
-        else c = (a * (32 - ratio) + b * ratio) / 32;
-        out |= (uint32_t)c << sh;
+    if (add) {
+        uint32_t r = ((top >> 16) & 0xFFu) + ((under >> 16) & 0xFFu);
+        uint32_t g = ((top >> 8) & 0xFFu) + ((under >> 8) & 0xFFu);
+        uint32_t b = (top & 0xFFu) + (under & 0xFFu);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        return (r << 16) | (g << 8) | b;
     }
-    return out;
+    if (ratio == 0) return top;
+    const uint32_t a = (uint32_t)(32 - ratio), b = (uint32_t)ratio;
+    const uint32_t rb = (((top & 0x00FF00FFu) * a + (under & 0x00FF00FFu) * b) >> 5) & 0x00FF00FFu;
+    const uint32_t g  = (((top & 0x0000FF00u) * a + (under & 0x0000FF00u) * b) >> 5) & 0x0000FF00u;
+    return rb | g;
 }
 
 static inline uint32_t apply_co(uint32_t rgb, int orr, int og, int ob)
@@ -877,10 +996,11 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
 {
     vdp2_t *v = &s->vdp2;
     const int width = v->disp_width;
-    px_t lay[L_COUNT][704];
+    px_t lay_buf[L_COUNT * 704];
+    px_t *lay[L_COUNT];
+    for (int l = 0; l < L_COUNT; l++) lay[l] = lay_buf + (size_t)l * (size_t)width;
     static const int cc_bit[L_COUNT] = {0, 1, 2, 3, 4, 6};
     static const int co_bit[L_COUNT + 1] = {0, 1, 2, 3, 4, 6, 5};
-    static const int order[L_COUNT] = {L_SPR, L_RBG0, L_NBG0, L_NBG1, L_NBG2, L_NBG3};
 
     const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
     for (int y = y_start; y < y_end; y += y_step) {
@@ -895,24 +1015,17 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
         int active[L_COUNT];
         int nactive = 0;
 
-        /* Render only enabled layers and only zero their line buffers. */
-        memset(lay[L_SPR], 0, (size_t)width * sizeof(px_t));
-        render_sprite_line(s, r, y, width, lay[L_SPR]);
-        active[nactive++] = L_SPR;
+        /* Render only enabled layers and omit completely transparent rows from compositing. */
+        if (render_sprite_line(s, r, y, width, lay[L_SPR]))
+            active[nactive++] = L_SPR;
 
-        if (bgon & 0x10) {
-            memset(lay[L_RBG0], 0, (size_t)width * sizeof(px_t));
-            render_rbg0_line(v, r, y, width, lay[L_RBG0]);
+        if ((bgon & 0x10) && render_rbg0_line(v, r, y, width, lay[L_RBG0]))
             active[nactive++] = L_RBG0;
-        }
+
         for (int n = 0; n < 4; n++) {
-            if (bgon & (1u << n)) {
-                memset(lay[n], 0, (size_t)width * sizeof(px_t));
-                render_nbg_line(v, r, n, y, width, lay[n]);
+            if ((bgon & (1u << n)) && render_nbg_line(v, r, n, y, width, lay[n]))
                 active[nactive++] = n;
-            }
         }
-        (void)order;
 
         /* Hoist per-line color offset, ratio and CC parameters out of the x loop. */
         const uint16_t co_en_reg = REG(r, 0x110), co_sel_reg = REG(r, 0x112);
@@ -923,10 +1036,13 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
         const int cob_g = (int16_t)(REG(r, 0x11C) << 7) >> 7;
         const int cob_b = (int16_t)(REG(r, 0x11E) << 7) >> 7;
         int co_en[L_COUNT + 1], co_r[L_COUNT + 1], co_g[L_COUNT + 1], co_b[L_COUNT + 1];
+        int any_co = 0;
         for (int l = 0; l <= L_COUNT; l++) {
             co_en[l] = (co_en_reg >> co_bit[l]) & 1;
             if ((co_sel_reg >> co_bit[l]) & 1) { co_r[l] = cob_r; co_g[l] = cob_g; co_b[l] = cob_b; }
             else { co_r[l] = coa_r; co_g[l] = coa_g; co_b[l] = coa_b; }
+            if (co_en[l] && (co_r[l] | co_g[l] | co_b[l]) == 0) co_en[l] = 0;
+            any_co |= co_en[l];
         }
         const int l_ratio[L_COUNT] = {
             REG(r, 0x108) & 0x1F, (REG(r, 0x108) >> 8) & 0x1F,
@@ -934,15 +1050,24 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
             REG(r, 0x10C) & 0x1F, 0
         };
 
-        /* back screen */
+        /* back screen & line color screen */
         uint32_t bkta = (((uint32_t)REG(r, 0xAC) << 16 | REG(r, 0xAE)) & 0x7FFFF) * 2;
         uint32_t back = rgb555(vram16(v, (REG(r, 0xAC) & 0x8000) ? bkta + (uint32_t)y * 2 : bkta));
         uint32_t back_co = co_en[L_COUNT] ? apply_co(back, co_r[L_COUNT], co_g[L_COUNT], co_b[L_COUNT]) : back;
+        const uint16_t lnclen = REG(r, 0xE8);
+        uint32_t lncl = 0;
+        if (lnclen & 0x3Fu) {
+            uint32_t lcta_reg = ((uint32_t)REG(r, 0xA8) << 16) | REG(r, 0xAA);
+            uint32_t lcta = (lcta_reg & 0x7FFFFu) * 2u;
+            uint16_t lc_entry = vram16(v, (lcta_reg & 0x80000000u) ? lcta + (uint32_t)y * 2u : lcta);
+            uint8_t lc_msb;
+            lncl = cram_color(v, r, lc_entry & 0x7FFu, &lc_msb);
+        }
         const uint16_t ccctl = REG(r, 0xEC);
         const int cc_add = (ccctl >> 8) & 1;
 
-        if (co_en_reg == 0 && (ccctl & 0x7Fu) == 0) {
-            /* Fast path: no color offset and no color calculation on this scanline. */
+        if (!any_co && (ccctl & 0x7Fu) == 0) {
+            /* Fast path: no active color offset and no color calculation on this scanline. */
             for (int x = 0; x < width; x++) {
                 int top = -1, tp = 0, shadow = 0;
                 for (int k = 0; k < nactive; k++) {
@@ -975,9 +1100,18 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
                 int cc_layer_en = top == L_SPR ? lay[top][x].cc : ((ccctl >> cc_bit[top]) & 1) && lay[top][x].cc;
                 if (cc_layer_en) {
                     int ratio = top == L_SPR ? lay[top][x].ratio : l_ratio[top];
-                    uint32_t under = second >= 0 ? lay[second][x].rgb : back;
-                    if (second >= 0 && co_en[second]) under = apply_co(under, co_r[second], co_g[second], co_b[second]);
-                    col = blend(col, under, ratio, cc_add);
+                    if (cc_add || ratio != 0) {
+                        uint32_t under;
+                        if ((lnclen >> top) & 1) {
+                            under = lncl;
+                        } else if (second >= 0) {
+                            under = lay[second][x].rgb;
+                            if (co_en[second]) under = apply_co(under, co_r[second], co_g[second], co_b[second]);
+                        } else {
+                            under = back_co;
+                        }
+                        col = blend(col, under, ratio, cc_add);
+                    }
                 }
                 if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7F;
                 dst[x] = col;
@@ -1084,7 +1218,9 @@ void vdp2_render_frame(saturn_t *s)
         dm &= dm - 1;
         memcpy(sv->vram + ((size_t)c << 13), v->vram + ((size_t)c << 13), 8192);
     }
-    memcpy(sv->cram, v->cram, sizeof v->cram);
+    if (v->cram_dirty) {
+        memcpy(sv->cram, v->cram, sizeof v->cram);
+    }
     memcpy(sv->regs, v->regs, sizeof v->regs);
     if (v->line_regs_used) {
         memcpy(sv->line_regs, v->line_regs, (size_t)v->disp_lines * sizeof v->line_regs[0]);
@@ -1101,7 +1237,10 @@ void vdp2_render_frame(saturn_t *s)
     if (fb_bytes > sizeof sv1->fb[0]) fb_bytes = sizeof sv1->fb[0];
     memcpy(sv1->fb[sv1->draw_fb ^ 1], s->vdp1.fb[s->vdp1.draw_fb ^ 1], fb_bytes);
 
-    vdp2_build_cram_lut(sv);
+    if (v->cram_dirty) {
+        vdp2_build_cram_lut(sv);
+        v->cram_dirty = 0;
+    }
     g_vdp2_pool.out_w = width;
     g_vdp2_pool.out_h = height;
 
@@ -1117,7 +1256,10 @@ void vdp2_render_frame(saturn_t *s)
     pthread_mutex_unlock(&g_vdp2_pool.mu);
     if (v->frame_w == 0) { v->frame_w = width; v->frame_h = height; }
 #else
-    vdp2_build_cram_lut(v);
+    if (v->cram_dirty) {
+        vdp2_build_cram_lut(v);
+        v->cram_dirty = 0;
+    }
     v->frame_w = width;
     v->frame_h = height;
     vdp2_render_band(s, 0, height, 1);

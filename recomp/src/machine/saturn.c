@@ -27,7 +27,7 @@ static uint8_t *mem_ptr(saturn_t *s, uint32_t a, int write)
         if (a < 0x05C80000u) return &s->vdp1.vram[a & 0x7FFFF];
         return &s->vdp1.fb[s->vdp1.draw_fb][a & 0x3FFFF];
     case 0x5E: if (write) s->vdp2.vram_dirty |= 1ULL << ((a >> 13) & 63u); return &s->vdp2.vram[a & 0x7FFFF];
-    case 0x5F: if (a < 0x05F80000u) return &s->vdp2.cram[a & 0xFFF]; return NULL;
+    case 0x5F: if (a < 0x05F80000u) { if (write) s->vdp2.cram_dirty = 1; return &s->vdp2.cram[a & 0xFFF]; } return NULL;
     default:
         if (a >= 0x06000000u) return &s->wram_hi[a & 0xFFFFF];
         return NULL;
@@ -225,7 +225,7 @@ void saturn_run_frame(saturn_t *s)
     const int lines = 263;
     const int64_t cpl = s->cycles_per_line;
 #if defined(__aarch64__) || defined(__arm__)
-    const int64_t sh2_cpl = (cpl * 3) >> 3;
+    const int64_t sh2_cpl = (cpl * 3) / 5;
 #else
     const int64_t sh2_cpl = cpl;
 #endif

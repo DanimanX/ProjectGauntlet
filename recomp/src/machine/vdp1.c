@@ -10,6 +10,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 static inline uint16_t vr16(const vdp1_t *v, uint32_t a) { a &= 0x7FFFE; return (uint16_t)(v->vram[a] << 8 | v->vram[a + 1]); }
 
@@ -38,27 +41,134 @@ static void erase_fb(saturn_t *s, int which)
     v1_erase(&t, x0, y0, x1, y1, v->ewdr);
 }
 
-/* Draws one decoded command at 1x into the draw framebuffer. */
-static void draw_cmd(saturn_t *s, const v1_cmd_t *c)
+/* Decoded command batch for direct 1x rasterization and multi-band parallel rendering. */
+typedef struct {
+    v1_cmd_t cmd;
+    int16_t y0, y1;
+} v1_bcmd_t;
+
+static v1_bcmd_t *g_v1_cmds;
+static int g_v1_cap;
+
+static void cmd_y_bounds(const v1_cmd_t *c, int16_t *y0_out, int16_t *y1_out, int *work_out)
 {
-    vdp1_t *v = &s->vdp1;
-    vlog_draw_cmd(s, c);
-    static v1_job_t *jobs;
-    static int cap;
-    int n;
-    while ((n = v1_cmd_jobs(c, 0, 1, jobs, cap)) < 0) {
-        cap = cap ? cap * 2 : 4096;
-        jobs = (v1_job_t *)realloc(jobs, (size_t)cap * sizeof *jobs);
+    int y0 = 0, y1 = V1_FB_H - 1, w = 16;
+    if (c->kind == V1K_RECT) {
+        y0 = c->y[0]; y1 = c->y[0] + c->y[1] - 1;
+        w = c->y[1] > 0 ? c->y[1] : 0;
+    } else if (c->kind == V1K_QUAD) {
+        y0 = y1 = c->y[0];
+        for (int i = 1; i < 4; i++) {
+            if (c->y[i] < y0) y0 = c->y[i];
+            if (c->y[i] > y1) y1 = c->y[i];
+        }
+        int dl = abs(c->x[3] - c->x[0]), dly = abs(c->y[3] - c->y[0]);
+        int dr = abs(c->x[2] - c->x[1]), dry = abs(c->y[2] - c->y[1]);
+        if (dly > dl) dl = dly;
+        if (dry > dr) dr = dry;
+        w = (dl > dr ? dl : dr) + 1;
+    } else {
+        y0 = y1 = c->y[0];
+        int segs = c->segs ? c->segs : 1;
+        for (int i = 1; i <= segs && i < 4; i++) {
+            if (c->y[i] < y0) y0 = c->y[i];
+            if (c->y[i] > y1) y1 = c->y[i];
+        }
+        w = 8;
     }
-    const v1_target_t t = { v->fb[v->draw_fb], NULL, 1 };
-    for (int i = 0; i < n; i++) v1_raster_job(&t, v->vram, c, &jobs[i]);
+    if (y0 < 0) y0 = 0;
+    if (y1 > c->sys_clip_y) y1 = c->sys_clip_y;
+    if (y1 >= V1_FB_H) y1 = V1_FB_H - 1;
+    if ((c->cmd_mode & 0x600) == 0x400) {
+        if (y0 < c->uclip_y0) y0 = c->uclip_y0;
+        if (y1 > c->uclip_y1) y1 = c->uclip_y1;
+    }
+    *y0_out = (int16_t)y0;
+    *y1_out = (int16_t)y1;
+    *work_out = (y0 <= y1) ? w : 0;
 }
+
+static void render_strip(uint8_t *fb_be, const uint8_t *vram, const v1_bcmd_t *cmds, int ncmds, int by0, int by1)
+{
+    for (int i = 0; i < ncmds; i++) {
+        if (cmds[i].y1 < by0 || cmds[i].y0 > by1) continue;
+        v1_draw_cmd_1x(fb_be, vram, &cmds[i].cmd, by0, by1);
+    }
+}
+
+#if !defined(_WIN32)
+#define VDP1_WORKERS 3
+#define VDP1_STRIPS  16
+typedef struct {
+    uint8_t *fb;
+    const uint8_t *vram;
+    const v1_bcmd_t *cmds;
+    int ncmds;
+    int max_y;
+    int next_strip;
+    int remaining;
+    uint64_t gen;
+    int started;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_go;
+    pthread_cond_t cv_done;
+    pthread_t th[VDP1_WORKERS];
+} vdp1_pool_t;
+
+static vdp1_pool_t g_vdp1_pool;
+
+static void vdp1_run_strips(void)
+{
+    const int total_h = g_vdp1_pool.max_y + 1;
+    for (;;) {
+        int s = __atomic_fetch_add(&g_vdp1_pool.next_strip, 1, __ATOMIC_RELAXED);
+        if (s >= VDP1_STRIPS) break;
+        int by0 = (s * total_h) / VDP1_STRIPS;
+        int by1 = ((s + 1) * total_h) / VDP1_STRIPS - 1;
+        if (by0 <= by1)
+            render_strip(g_vdp1_pool.fb, g_vdp1_pool.vram, g_vdp1_pool.cmds, g_vdp1_pool.ncmds, by0, by1);
+    }
+}
+
+static void *vdp1_worker_fn(void *arg)
+{
+    (void)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_vdp1_pool.mu);
+        while (g_vdp1_pool.gen == seen)
+            pthread_cond_wait(&g_vdp1_pool.cv_go, &g_vdp1_pool.mu);
+        seen = g_vdp1_pool.gen;
+        pthread_mutex_unlock(&g_vdp1_pool.mu);
+
+        vdp1_run_strips();
+
+        pthread_mutex_lock(&g_vdp1_pool.mu);
+        if (--g_vdp1_pool.remaining == 0)
+            pthread_cond_signal(&g_vdp1_pool.cv_done);
+        pthread_mutex_unlock(&g_vdp1_pool.mu);
+    }
+    return NULL;
+}
+
+static void vdp1_pool_init(void)
+{
+    if (g_vdp1_pool.started) return;
+    pthread_mutex_init(&g_vdp1_pool.mu, NULL);
+    pthread_cond_init(&g_vdp1_pool.cv_go, NULL);
+    pthread_cond_init(&g_vdp1_pool.cv_done, NULL);
+    for (int i = 0; i < VDP1_WORKERS; i++)
+        pthread_create(&g_vdp1_pool.th[i], NULL, vdp1_worker_fn, NULL);
+    g_vdp1_pool.started = 1;
+}
+#endif
 
 void vdp1_draw(saturn_t *s)
 {
     vdp1_t *v = &s->vdp1;
     uint32_t addr = 0, ret = 0;
     int has_ret = 0, count = 0;
+    int ncmds = 0, total_work = 0, max_y = 0, has_uclip_out = 0;
     v->edsr = (uint16_t)((v->edsr & 2) ? 1 : 0);
     vlog_draw_begin(s, v->draw_fb);
     for (; count < 20000; count++) {
@@ -143,7 +253,27 @@ void vdp1_draw(saturn_t *s)
                 break;
             default: draw = 0; break;
             }
-            if (draw && !s->skip_video) draw_cmd(s, &d);
+            if (draw) {
+                vlog_draw_cmd(s, &d);
+                if (!s->skip_video) {
+                    int16_t cy0, cy1;
+                    int work;
+                    cmd_y_bounds(&d, &cy0, &cy1, &work);
+                    if (work > 0) {
+                        if (ncmds >= g_v1_cap) {
+                            g_v1_cap = g_v1_cap ? g_v1_cap * 2 : 512;
+                            g_v1_cmds = (v1_bcmd_t *)realloc(g_v1_cmds, (size_t)g_v1_cap * sizeof *g_v1_cmds);
+                        }
+                        g_v1_cmds[ncmds].cmd = d;
+                        g_v1_cmds[ncmds].y0 = cy0;
+                        g_v1_cmds[ncmds].y1 = cy1;
+                        ncmds++;
+                        total_work += work;
+                        if (cy1 > max_y) max_y = cy1;
+                        if ((d.cmd_mode & 0x600) == 0x600) has_uclip_out = 1;
+                    }
+                }
+            }
         }
         v->lopr = (uint16_t)(a >> 3);
         switch (jp & 3) {
@@ -156,6 +286,37 @@ void vdp1_draw(saturn_t *s)
         case 3:
             if (has_ret) { addr = ret; has_ret = 0; } else addr = a + 32;
             break;
+        }
+    }
+    if (ncmds > 0 && !s->skip_video) {
+        uint8_t *fb = v->fb[v->draw_fb];
+#if !defined(_WIN32)
+        if (total_work >= 400 && !has_uclip_out && max_y >= VDP1_STRIPS) {
+            vdp1_pool_init();
+            g_vdp1_pool.fb = fb;
+            g_vdp1_pool.vram = v->vram;
+            g_vdp1_pool.cmds = g_v1_cmds;
+            g_vdp1_pool.ncmds = ncmds;
+            g_vdp1_pool.max_y = max_y;
+            __atomic_store_n(&g_vdp1_pool.next_strip, 0, __ATOMIC_RELEASE);
+
+            pthread_mutex_lock(&g_vdp1_pool.mu);
+            g_vdp1_pool.remaining = VDP1_WORKERS;
+            g_vdp1_pool.gen++;
+            pthread_cond_broadcast(&g_vdp1_pool.cv_go);
+            pthread_mutex_unlock(&g_vdp1_pool.mu);
+
+            vdp1_run_strips();
+
+            pthread_mutex_lock(&g_vdp1_pool.mu);
+            while (g_vdp1_pool.remaining > 0)
+                pthread_cond_wait(&g_vdp1_pool.cv_done, &g_vdp1_pool.mu);
+            pthread_mutex_unlock(&g_vdp1_pool.mu);
+        } else
+#endif
+        {
+            (void)has_uclip_out;
+            render_strip(fb, v->vram, g_v1_cmds, ncmds, 0, max_y);
         }
     }
     vlog_draw_end(s, v->draw_fb);
@@ -187,9 +348,10 @@ void vdp1_vblank_in(saturn_t *s)
     else {
         if (v->erase_pending) { v->erase_armed = 1; v->erase_pending = 0; }
         if (v->fb_change_pending) { swap(s); changed = 1; v->fb_change_pending = 0; }
+        /* VBE erases the newly switched draw buffer on change; never wipe an in-progress buffer. */
+        if (changed && (v->tvmr & 8)) erase_fb(s, v->draw_fb);
     }
     (void)fct;
-    if (v->tvmr & 8) erase_fb(s, v->draw_fb);         /* VBE */
     v->draw_pending = changed && v->ptmr == 2;
 }
 

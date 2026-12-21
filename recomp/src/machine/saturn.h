@@ -164,6 +164,7 @@ typedef struct {
     uint8_t line_regs_valid[256];
     uint64_t vram_dirty;        /* 64 x 8 KB dirty chunks for async snapshot */
     int line_regs_used;         /* nonzero if VDP2 regs changed mid-frame */
+    int cram_dirty;             /* nonzero if CRAM changed since last LUT build */
 } vdp2_t;
 
 /* ----------------------------------------------------------------- SCSP */

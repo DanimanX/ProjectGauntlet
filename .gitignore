@@ -19,6 +19,7 @@ baserom/*
 # Build artifacts
 build/*
 !build/.gitkeep
+dist/
 *.o
 *.obj
 *.elf

@@ -662,9 +662,9 @@ int main(int argc, char** argv) {
     void* gpu_dev = nullptr;
     SDL_Renderer* ren = create_renderer(win, st.renderer, &gpu_dev);
     if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
-    /* Software video on handhelds (FH_SDL2) paces via frames_due(); disabling VSync avoids
+    /* Software video on handhelds (RG_SDL2) paces via frames_due(); disabling VSync avoids
      * snapping 45-55 fps down to 30/20 fps on 60 Hz panels. */
-#ifdef FH_SDL2
+#ifdef RG_SDL2
     SDL_SetRenderVSync(ren, 0);
 #else
     SDL_SetRenderVSync(ren, benchmark ? 0 : 1);

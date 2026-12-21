@@ -440,18 +440,18 @@ bool rbg0_dot(int x, out Px o) {
         bool k_word1 = (ktctl & 2u) != 0u;
         uint k_mode = (ktctl >> 2) & 3u;
         uint k_base = (REG(0xB6u) & 7u) << 17;
-        uvec2 ka = add64(add64(i64(int(vram32(rpta + 0x54u))), mul64(i64(int(vram32(rpta + 0x58u))), i64(y))),
+        uvec2 ka = add64(add64(uvec2(vram32(rpta + 0x54u), 0u), mul64(i64(int(vram32(rpta + 0x58u))), i64(y))),
                          mul64(i64(int(vram32(rpta + 0x5Cu))), i64(x)));
-        int idx = int(sar64(ka, 16).x);
+        uint idx = (ka.x >> 16 | (ka.y << 16)) & 0xFFFFu;
         if (k_word1) {
-            uint cw = vram16(k_base + (uint(idx * 2) & 0x7FFFEu));
+            uint cw = vram16(k_base + ((idx * 2u) & 0x3FFFEu));
             if ((cw & 0x8000u) != 0u) return false;
             uvec2 kv = i64((int(cw << 17) >> 17) << 6);
             if (k_mode == 0u) { kx = kv; ky = kv; }
             else if (k_mode == 1u) kx = kv;
             else if (k_mode == 2u) ky = kv;
         } else {
-            uint cd = vram32(k_base + (uint(idx * 4) & 0x7FFFCu));
+            uint cd = vram32(k_base + ((idx * 4u) & 0x3FFFCu));
             if ((cd & 0x80000000u) != 0u) return false;
             uvec2 kv = i64(int(cd << 8) >> 8);
             if (k_mode == 0u) { kx = kv; ky = kv; }
@@ -548,11 +548,22 @@ void main() {
         if (top < 0) res = color_offset(6, back);
         else {
             uint col = lay[top].rgb;
-            uint under = second >= 0 ? lay[second].rgb : back;
+            uint lnclen = REG(0xE8u);
             bool cc_en = top == L_SPR ? lay[top].cc != 0u : (((ccctl >> cc_bit[top]) & 1u) != 0u && lay[top].cc != 0u);
             if (cc_en) {
                 int ratio = top == L_SPR ? int(lay[top].ratio) : layer_ratio(top);
-                if (second >= 0) under = color_offset(second, under);
+                uint under;
+                if (((lnclen >> uint(top)) & 1u) != 0u) {
+                    uint lcta_reg = (REG(0xA8u) << 16) | REG(0xAAu);
+                    uint lcta = (lcta_reg & 0x7FFFFu) * 2u;
+                    uint lc_entry = vram16((lcta_reg & 0x80000000u) != 0u ? lcta + uint(line_y) * 2u : lcta);
+                    uint lc_msb;
+                    under = cram_color(lc_entry & 0x7FFu, lc_msb);
+                } else if (second >= 0) {
+                    under = color_offset(second, lay[second].rgb);
+                } else {
+                    under = color_offset(6, back);
+                }
                 col = blend(color_offset(top, col), under, ratio, ((ccctl >> 8) & 1u) != 0u);
             } else col = color_offset(top, col);
             if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7Fu;

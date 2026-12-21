@@ -143,6 +143,7 @@ int saturn_load_state(saturn_t *s, const char *path, char *err, int errlen)
     memcpy(s->wram_hi, hi, 0x100000);
     for (int i = 0; i < 256; i++) s->wram_hi_gen[i]++;
     s->vdp2.vram_dirty = ~0ULL;
+    s->vdp2.cram_dirty = 1;
     fh_m68k_state_set(m68k);
     free(n); free(lo); free(hi); free(m68k);
     /* the backup RAM is the one on disk now: the loaded copy is the one to keep */

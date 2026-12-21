@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
                 bool bad = false;
                 checked++;
                 if (scale == 1 && composed && gpu.read_output(pic)) {
+                    vdp2_sync(s);
                     const int w = s->vdp2.frame_w, h = s->vdp2.frame_h;
                     long diff = 0;
                     if (gpu.out_w() != w || gpu.out_h() != h) diff = 1;
