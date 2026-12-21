@@ -33,6 +33,7 @@ void vdp2_reset(saturn_t *s)
     memset(v->cram, 0, sizeof v->cram);
     memset(v->regs, 0, sizeof v->regs);
     memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
+    v->vram_dirty = ~0ULL;
     v->line_regs_used = 0;
     v->disp_lines = 224;
     v->disp_width = 320;
