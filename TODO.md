@@ -1,9 +1,16 @@
 # ProjectGauntlet — TODO & Goals
 
-## Active Goals (Next Milestone — v0.0.5)
+## Active Goals (Next Milestone — v0.0.6)
 - Test & benchmark the Nintendo Switch `.nro` (`Turbo Switch Vulkan` / Mesa 26.2.3 NVK) on real Switch hardware (handheld 720p & docked 1080p) and explore direct Vulkan compute VDP1/VDP2 backend on Switch.
 - Profile Stage 2–7 bosses/sub-bosses end-to-end on RG34XX @ 1.704 GHz and TrimUI Smart Pro @ 2.0 GHz.
 - Expand gradual SHC 5.0r32 matching decompilation overrides in `recomp/src/machine/decomp_bridge.c`.
+
+## Completed in v0.0.5
+- [x] **M2 ShotTriggers-Style Functional 16:9 Gadget Bezel** ([recomp/tools/gen_m2_bezel.py](recomp/tools/gen_m2_bezel.py), [recomp/src/host/bezel.cpp](recomp/src/host/bezel.cpp), [recomp/src/host/telemetry.h](recomp/src/host/telemetry.h), [recomp/assets/bezel/gauntlet_16x9.jpg](recomp/assets/bezel/gauntlet_16x9.jpg)):
+  - Redesigned the 16:9 bezel from scratch as a clean matte dark industrial chassis framing a pure 4:3 (`1440×1080`) CRT aperture with 10 live functional gadgets inspired by M2 ShotTriggers ports.
+  - Left wing: `MISSION` (stage number, official TF5 codename, mission timer, `BOSS`/phase indicator, progress bar), `ARMAMENT` (all 5 weapons with `EQUIPPED`/`OVER WEAPON`/`STANDBY`/`UNACQUIRED` states), `THRUST` (25–100% engine LEDs), `CRAW UNIT` (3 satellite pod cores), and `SHIP STOCK` (vector RVR-01 silhouettes + integrity bar).
+  - Right wing: `SCORE / RATE` (9-digit live score, WRAM Hi-Score `0x0608BE20`, score/sec rate + 32-bar sparkline), `OVER WEAPON` (16-segment color-graded reactor bar + `OVER DRIVE!` badge), `THREAT / BOSS` (animated hazard-striped `BOSS ALERT`/`CRITICAL!` banner via WRAM `0x0608BE18`), `INPUT MONITOR` (live 8-way arcade stick + Sega Saturn 6-button + L/R/ST display), and `SYSTEM` status.
+  - Added exact pixel-snapped run-length bitmap text at 1080p/4K + padded bilinear glyph atlas for crisp 720p handhelds (Nintendo Switch), and fixed `RG_SDL2` `SDL_RenderTexture` source-rect cropping in `sdl_compat.h`.
 
 ## Completed in v0.0.4
 - [x] **Fixed Audio When FPS Is Not Synchronized (Adaptive PI Resampling & Click-Free Smoothing)** ([recomp/src/host/main.cpp](recomp/src/host/main.cpp), [recomp/src/host/sdl_compat.h](recomp/src/host/sdl_compat.h), [recomp/src/host/audio_remaster.cpp](recomp/src/host/audio_remaster.cpp)):

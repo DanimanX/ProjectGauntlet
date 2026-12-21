@@ -6,12 +6,11 @@
 
 struct BezelConfig {
     bool enabled = true;
-    bool anim = true;       // cockpit cores, weapon LEDs, reactor, particles
-    bool hud = true;        // live RAM telemetry panels (weapons, speed, CRAW, Over Weapon, alert)
+    bool anim = true;       // live animations, surge pulse, boss warning strobe
+    bool hud = true;        // live RAM telemetry gadgets (M2 ShotTriggers style)
     int scanlines = 0;      // 0 = Off, 1 = Subtle, 2 = Strong
 };
 
-struct BezelCircle { float x, y, r; };
 struct BezelRect { float x0, y0, x1, y1; };
 
 // Layout read from gauntlet_16x9.ini next to the artwork. Coordinates are in image pixels.
@@ -19,17 +18,25 @@ struct BezelLayout {
     std::string image;
     int img_w = 0, img_h = 0;
     BezelRect window{0, 0, 0, 0};
-    BezelCircle core_shield{};            // Left top: RVR-01 Gauntlet ship / shield core
-    BezelCircle weapon[5]{};              // Left middle: 5 weapon sockets
-    BezelCircle craw[3]{};                // Left bottom: 3 CRAW satellite sockets
-    BezelCircle core_overweapon{};        // Right top: Over Weapon plasma reactor
-    BezelRect bar_telemetry{0, 0, 0, 0};  // Right middle: vertical tactical gauge bay
-    BezelCircle beacon_boss{};            // Right bottom: boss / threat warning beacon
-    BezelRect sparks_left{0, 0, 0, 0}, sparks_right{0, 0, 0, 0};
+
+    // Left wing M2 gadget bays
+    BezelRect panel_stage{0, 0, 0, 0};
+    BezelRect panel_weapons{0, 0, 0, 0};
+    BezelRect panel_speed{0, 0, 0, 0};
+    BezelRect panel_craw{0, 0, 0, 0};
+    BezelRect panel_stock{0, 0, 0, 0};
+
+    // Right wing M2 gadget bays
+    BezelRect panel_score{0, 0, 0, 0};
+    BezelRect panel_overweapon{0, 0, 0, 0};
+    BezelRect panel_threat{0, 0, 0, 0};
+    BezelRect panel_input{0, 0, 0, 0};
+    BezelRect panel_system{0, 0, 0, 0};
+
     bool load(const std::string& ini_path);
 };
 
-// 16:9 illustrated Thunder Force V (RVR-01 Gauntlet) cockpit bezel with live functional panels.
+// 16:9 M2 ShotTriggers-style functional gadget bezel for Thunder Force V (RVR-01 Gauntlet).
 class BezelRenderer {
 public:
     BezelRenderer() = default;
@@ -54,7 +61,7 @@ private:
     std::vector<uint8_t> pixels_;
     SDL_Texture* art_tex_ = nullptr;
     SDL_Texture* glow_tex_ = nullptr;
-    SDL_Texture* ring_tex_ = nullptr;
+    SDL_Texture* font_tex_ = nullptr;
     SDL_Renderer* owner_ = nullptr;
 
     void ensure_textures(SDL_Renderer* ren);

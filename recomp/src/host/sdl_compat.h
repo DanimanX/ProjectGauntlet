@@ -191,7 +191,10 @@ static inline const char* SDL_GetRendererName(SDL_Renderer* r) {
 }
 static inline int SDL_SetRenderScale(SDL_Renderer* r, float x, float y) { return SDL_RenderSetScale(r, x, y); }
 static inline int SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, const SDL_FRect* dst) {
-    (void)src;
+    if (src) {
+        SDL_Rect sr{(int)src->x, (int)src->y, (int)src->w, (int)src->h};
+        return SDL_RenderCopyF(r, t, &sr, dst);
+    }
     return SDL_RenderCopyF(r, t, nullptr, dst);
 }
 static inline void SDL_RenderDebugText(SDL_Renderer* r, float x, float y, const char* s) {

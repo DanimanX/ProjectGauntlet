@@ -516,7 +516,10 @@ static int bezel_preview(int argc, char** argv, const char* out_bmp) {
         else if (!std::strcmp(argv[j], "--speed") && j + 1 < argc) { tel.valid = true; tel.speed = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--craw") && j + 1 < argc) { tel.valid = true; tel.craw = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--overweapon") && j + 1 < argc) { tel.valid = true; tel.overweapon_energy = (float)std::atof(argv[++j]); tel.overweapon_active = tel.overweapon_energy >= 0.7f; }
-        else if (!std::strcmp(argv[j], "--boss")) { tel.valid = true; tel.boss_warning = true; }
+        else if (!std::strcmp(argv[j], "--boss")) { tel.valid = true; tel.boss_warning = true; tel.boss_phase = true; }
+        else if (!std::strcmp(argv[j], "--score") && j + 1 < argc) { tel.valid = true; tel.score = (uint32_t)std::strtoul(argv[++j], nullptr, 10); }
+        else if (!std::strcmp(argv[j], "--stage") && j + 1 < argc) { tel.valid = true; tel.stage = (uint32_t)std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--pad") && j + 1 < argc) { tel.pad_bits = (uint16_t)std::strtoul(argv[++j], nullptr, 16); }
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
     SDL_Window* w = SDL_CreateWindow("ProjectGauntlet preview", ow, oh, SDL_WINDOW_HIDDEN);
@@ -1141,7 +1144,7 @@ int main(int argc, char** argv) {
                 sat->skip_video = 0;
             }
             if (pad_log) std::fprintf(pad_log, "%lld %04x\n", (long long)sat->frame_count, padw);
-            treader.update(sat->wram_hi, tel);
+            treader.update(sat->wram_hi, tel, padw);
             {
                 const int64_t sec_off = (sat->cdb.fad >= sat->cdb.playing_start_fad)
                                             ? (int64_t)(sat->cdb.fad - sat->cdb.playing_start_fad) : 0;
