@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ProjectGauntletRecomp VERSION 0.0.3 LANGUAGES C CXX)
+project(ProjectGauntletRecomp VERSION 0.0.4 LANGUAGES C CXX)
 
 # Native PC recompilation of Thunder Force V (Sega Saturn, Japan T-1811G), built on the
 # ProjectGauntlet decompilation in ../src.
@@ -12,9 +12,18 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(FH_SDL2 "Build the host against the system SDL2 (handhelds whose firmware SDL2 drives the GPU)" OFF)
+option(FH_SWITCH_VULKAN "Link Turbo Switch Vulkan (Mesa 26.2.3 NVK libvulkan.a) on Nintendo Switch" OFF)
+set(FH_TURBO_VULKAN_DIR "" CACHE PATH "Path to extracted turbo-switch-vulkan package (lib/libvulkan.a, stubs/switch_elf_stubs.c)")
+set(FH_VULKAN_HEADERS_DIR "" CACHE PATH "Path containing vulkan/vulkan.h headers for Nintendo Switch")
 if(FH_SDL2)
-  find_package(SDL2 REQUIRED)
-  set(FH_SDL_TARGET SDL2::SDL2)
+  if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    set(FH_SDL_TARGET PkgConfig::SDL2)
+  else()
+    find_package(SDL2 REQUIRED)
+    set(FH_SDL_TARGET SDL2::SDL2)
+  endif()
 else()
   option(FH_FETCH_SDL "Download and build SDL3 if no system SDL3 is found" ON)
   find_package(SDL3 CONFIG QUIET)
@@ -119,8 +128,10 @@ else()
 endif()
 target_link_libraries(fhnative PUBLIC fhmachine)
 
-add_executable(fhrun tools/fhrun.c)
-target_link_libraries(fhrun PRIVATE fhnative)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  add_executable(fhrun tools/fhrun.c)
+  target_link_libraries(fhrun PRIVATE fhnative)
+endif()
 
 # GPU renderer (phase 6): VDP1 and VDP2 at N x on SDL_GPU compute shaders. The shaders are
 # GLSL compiled to SPIR-V with glslc at build time and embedded in the executable.
@@ -189,6 +200,27 @@ add_executable(projectgauntlet
   src/host/cdda_player.cpp
   src/host/subtitles.cpp
   src/host/tex_pack.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND FH_SWITCH_VULKAN)
+  if(NOT FH_TURBO_VULKAN_DIR OR NOT EXISTS "${FH_TURBO_VULKAN_DIR}/lib/libvulkan.a")
+    message(FATAL_ERROR "FH_SWITCH_VULKAN=ON requires FH_TURBO_VULKAN_DIR containing lib/libvulkan.a")
+  endif()
+  target_sources(projectgauntlet PRIVATE
+    src/host/switch_vk.cpp
+    "${FH_TURBO_VULKAN_DIR}/stubs/switch_elf_stubs.c")
+  set_source_files_properties(src/host/switch_vk.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
+  target_compile_definitions(projectgauntlet PRIVATE FH_SWITCH_VULKAN=1 VK_USE_PLATFORM_VI_NN=1)
+  if(FH_VULKAN_HEADERS_DIR)
+    target_include_directories(projectgauntlet PRIVATE "${FH_VULKAN_HEADERS_DIR}")
+  endif()
+  # Turbo Switch Vulkan MUST precede switch-sdl2 (which pulls in devkitPro's older libEGL.a)
+  # so every Mesa 26.2.3 NVK symbol resolves from libvulkan.a first.
+  target_link_options(projectgauntlet PRIVATE -Wl,--gc-sections -Wl,--allow-multiple-definition)
+  target_link_libraries(projectgauntlet PRIVATE
+    -Wl,--start-group
+    "${FH_TURBO_VULKAN_DIR}/lib/libvulkan.a"
+    expat zstd z nx stdc++ m
+    -Wl,--end-group)
+endif()
 target_link_libraries(projectgauntlet PRIVATE ${FH_SDL_TARGET} fhnative fhdisc fhvideo fhimage)
 target_compile_options(projectgauntlet PRIVATE -Wall -Wextra)
 target_compile_definitions(projectgauntlet PRIVATE FH_VERSION="${PROJECT_VERSION}"
@@ -214,7 +246,9 @@ if(FH_GPU)
 endif()
 if(FH_SDL2)
   target_compile_definitions(projectgauntlet PRIVATE RG_SDL2=1)
-  target_link_libraries(projectgauntlet PRIVATE ${CMAKE_DL_LIBS})
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    target_link_libraries(projectgauntlet PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 endif()
 option(FH_PACKAGE "Packaged build: settings, states and disc/ in the user's data folder (or next to the executable with portable.txt)" OFF)
 if(FH_PACKAGE)
@@ -232,12 +266,14 @@ endif()
 add_custom_command(TARGET projectgauntlet POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/bezel $<TARGET_FILE_DIR:projectgauntlet>/assets/bezel)
 
-add_executable(disc_info tests/disc_info.c)
-target_link_libraries(disc_info PRIVATE fhdisc)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  add_executable(disc_info tests/disc_info.c)
+  target_link_libraries(disc_info PRIVATE fhdisc)
 
-# What the bezel reads from work RAM, for fhrun RAM dumps (tests/spell_cast_test.py).
-add_executable(fhtelemetry tools/fhtelemetry.cpp)
-target_include_directories(fhtelemetry PRIVATE src/host)
+  # What the bezel reads from work RAM, for fhrun RAM dumps (tests/spell_cast_test.py).
+  add_executable(fhtelemetry tools/fhtelemetry.cpp)
+  target_include_directories(fhtelemetry PRIVATE src/host)
+endif()
 
 enable_testing()
 add_test(NAME no_disc_message COMMAND projectgauntlet)

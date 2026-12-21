@@ -97,7 +97,11 @@ static void render_strip(uint8_t *fb_be, const uint8_t *vram, const v1_bcmd_t *c
 }
 
 #if !defined(_WIN32)
+#ifdef __SWITCH__
+#define VDP1_WORKERS 2
+#else
 #define VDP1_WORKERS 3
+#endif
 #define VDP1_STRIPS  16
 typedef struct {
     uint8_t *fb;

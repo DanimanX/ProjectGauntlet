@@ -94,7 +94,7 @@ uint16_t scsp_reg_read(saturn_t *s, uint32_t off)
     }
 }
 
-static int g_dsp_last_step = 128;
+static int g_dsp_dirty = 1;
 
 void scsp_reg_write(saturn_t *s, uint32_t off, uint16_t v, uint16_t mask)
 {
@@ -103,7 +103,7 @@ void scsp_reg_write(saturn_t *s, uint32_t off, uint16_t v, uint16_t mask)
     uint16_t old = SR(off);
     uint16_t nv = (uint16_t)((old & ~mask) | (v & mask));
     SR(off) = nv;
-    if (off >= 0x800 && off < 0xC00) g_dsp_last_step = 128;
+    if (off >= 0x800 && off < 0xC00) g_dsp_dirty = 1;
     if (off < 0x400 && (off & 0x1F) == 0 && (nv & 0x1000)) {    /* KYONEX */
         SR(off) = nv & (uint16_t)~0x1000;
         key_on_off(s);
@@ -145,6 +145,7 @@ enum { EG_ATTACK, EG_DECAY1, EG_DECAY2, EG_RELEASE };
 #define SLOT(n, r) SR((n) * 0x20 + (r))
 
 static int32_t gain_q16[1024];  /* 2^(-u/64) in 16.16 for u = 0..1023 */
+static uint32_t eg_inc_lut[64];
 static int tables_ready;
 
 static void make_tables(void)
@@ -158,30 +159,28 @@ static void make_tables(void)
         for (int i = 1; i < 12; i++) { t *= x / i; e += t; }
         gain_q16[u] = (int32_t)(g * e * 65536.0 + 0.5);
     }
+    eg_inc_lut[0] = 0;
+    for (int rate = 1; rate < 64; rate++) {
+        uint64_t base = (uint64_t)(4 + (rate & 3)) << 14;
+        int sh = (rate >> 2) - 11;
+        eg_inc_lut[rate] = (uint32_t)(sh >= 0 ? base << sh : base >> -sh);
+    }
     tables_ready = 1;
 }
 
-static int oct_of(uint16_t pitch) { int o = (pitch >> 11) & 0xF; return o & 8 ? o - 16 : o; }
+static inline int oct_of(uint16_t pitch) { int o = (pitch >> 11) & 0xF; return o & 8 ? o - 16 : o; }
 
 /* Effective envelope rate 0..63 from a 5-bit rate and key rate scaling. */
-static int eg_rate(int r, uint16_t pitch, int krs)
+static inline int eg_rate(int r, uint16_t pitch, int krs)
 {
     if (r == 0) return 0;
     int rate = r * 2;
-    if (krs != 0xF) rate += krs + 2 * (oct_of(pitch) ) + ((pitch >> 9) & 1);
+    if (krs != 0xF) rate += krs + 2 * oct_of(pitch) + ((pitch >> 9) & 1);
     if (rate < 0) rate = 0;
     return rate > 63 ? 63 : rate;
 }
 
-/* Envelope steps per sample for an effective rate, 16.16 fixed point: rate 4k+j advances
- * (4+j)/4 * 2^(k-11) units per sample (so rate 63 is 7/4 * 16 units per sample). */
-static uint32_t eg_inc(int rate)
-{
-    if (rate == 0) return 0;
-    uint64_t base = (uint64_t)(4 + (rate & 3)) << 14;        /* (4+j)/4 in 16.16 */
-    int sh = (rate >> 2) - 11;
-    return (uint32_t)(sh >= 0 ? base << sh : base >> -sh);
-}
+static inline uint32_t eg_inc(int rate) { return eg_inc_lut[rate]; }
 
 static void key_on_off(saturn_t *s)
 {
@@ -202,18 +201,22 @@ static void key_on_off(saturn_t *s)
     }
 }
 
-static int32_t read_sample(const scsp_t *p, uint16_t r0, uint32_t sa, int32_t i)
+static inline int32_t read_sample(const uint8_t *ram, uint16_t r0, uint32_t sa, int32_t i)
 {
     int32_t v;
-    if (r0 & 0x10) v = (int8_t)p->ram[(sa + (uint32_t)i) & 0x7FFFF] << 8;                  /* PCM8B */
-    else {
+    if (r0 & 0x10) {
+        v = (int8_t)ram[(sa + (uint32_t)i) & 0x7FFFF] << 8;                  /* PCM8B */
+    } else {
         uint32_t a = (sa + 2u * (uint32_t)i) & 0x7FFFE;
-        v = (int16_t)(p->ram[a] << 8 | p->ram[a + 1]);
+        v = (int16_t)(ram[a] << 8 | ram[a + 1]);
     }
     int sbctl = (r0 >> 9) & 3;                          /* bit 0 flips the magnitude, bit 1 the sign */
-    if (sbctl & 1) v ^= 0x7FFF;
-    if (sbctl & 2) v ^= 0x8000;
-    return (int16_t)v;
+    if (__builtin_expect(sbctl != 0, 0)) {
+        if (sbctl & 1) v ^= 0x7FFF;
+        if (sbctl & 2) v ^= 0x8000;
+        v = (int16_t)v;
+    }
+    return v;
 }
 
 static void eg_step(saturn_t *s, int n)
@@ -269,8 +272,11 @@ static int32_t slot_sample(saturn_t *s, int n)
     }
     int ssctl = (r0 >> 7) & 3;
     int32_t v;
-    if (ssctl == 0) {
-        int32_t a = read_sample(p, r0, sa, idx), b = read_sample(p, r0, sa, idx + 1 > lea ? (lpctl ? lsa : idx) : idx + 1);
+    if (__builtin_expect(ssctl == 0, 1)) {
+        const uint8_t *ram = p->ram;
+        int32_t idx1 = idx + 1 > lea ? (lpctl ? lsa : idx) : idx + 1;
+        int32_t a = read_sample(ram, r0, sa, idx);
+        int32_t b = read_sample(ram, r0, sa, idx1);
         int32_t f = (int32_t)(p->slot[n].pos & 0xFFFF);
         v = a + (int32_t)(((int64_t)(b - a) * f) >> 16);
     } else if (ssctl == 1) {
@@ -328,17 +334,18 @@ static int32_t slot_sample(saturn_t *s, int n)
 
 static int32_t sx(int32_t v, int bits) { return (int32_t)((uint32_t)v << (32 - bits)) >> (32 - bits); }
 
-static uint16_t dsp_pack(int32_t v)
+static inline uint16_t dsp_pack(int32_t v)
 {
     v = sx(v, 24);
-    int sign = v < 0, e = 0;
-    uint32_t t = (uint32_t)v;
-    while (e < 12 && (((t >> 22) & 1) == (uint32_t)sign)) { t <<= 1; e++; }   /* count redundant sign bits */
-    uint32_t mant = e < 12 ? ((uint32_t)v << e >> 11) & 0x7FF : ((uint32_t)v & 0x7FF);
-    return (uint16_t)(sign << 15 | e << 11 | mant);
+    uint32_t sign = (uint32_t)v >> 31;
+    uint32_t m23 = (((uint32_t)v ^ (0u - sign)) & 0x7FFFFFu) << 9;
+    int e = m23 ? __builtin_clz(m23) : 12;
+    if (e > 12) e = 12;
+    uint32_t mant = e < 12 ? (((uint32_t)v << e) >> 11) & 0x7FFu : ((uint32_t)v & 0x7FFu);
+    return (uint16_t)(sign << 15 | (uint32_t)e << 11 | mant);
 }
 
-static int32_t dsp_unpack(uint16_t f)
+static inline int32_t dsp_unpack(uint16_t f)
 {
     /* Word 0 unpacks to +0.5 on paper (float zero is 0x6000). Games clear the ring with 0 before
      * moving it there, and Yabause plays that as silence; doing the same avoids a loud DC thump. */
@@ -351,83 +358,125 @@ static int32_t dsp_unpack(uint16_t f)
     return sx((int32_t)v, 24) >> e;
 }
 
+typedef struct {
+    uint8_t tra, twa, ira, iwa, ewa, coef, masa, shft;
+    uint8_t ysel, flags0, flags1;
+} scsp_dsp_op_t;
+/* flags0: b0=twt, b1=xsel, b2=iwt, b3=table, b4=mwt, b5=mrd, b6=ewt, b7=adrl
+ * flags1: b0=frcl, b1=yrl, b2=negb, b3=zero, b4=bsel, b5=nofl, b6=adreb, b7=nxadr */
+static scsp_dsp_op_t g_scsp_dsp_ops[128];
+static uint16_t g_scsp_dsp_raw[512];
+static int g_scsp_dsp_nops;
+
+static void dsp_rebuild_cache(const scsp_t *p)
+{
+    const uint16_t *base = &p->regs[0x800 >> 1];
+    memcpy(g_scsp_dsp_raw, base, sizeof g_scsp_dsp_raw);
+    int n = 0;
+    for (int step = 0; step < 128; step++) {
+        const uint16_t *w = &base[step * 4];
+        if (!(w[0] | w[1] | w[2] | w[3])) continue;
+        scsp_dsp_op_t o;
+        o.tra = (uint8_t)((w[0] >> 8) & 0x7F);
+        o.twa = (uint8_t)(w[0] & 0x7F);
+        o.ira = (uint8_t)((w[1] >> 6) & 0x3F);
+        o.iwa = (uint8_t)(w[1] & 0x1F);
+        o.ewa = (uint8_t)((w[2] >> 8) & 0xF);
+        o.coef = (uint8_t)((w[3] >> 9) & 0x3F);
+        o.masa = (uint8_t)((w[3] >> 2) & 0x1F);
+        o.shft = (uint8_t)((w[2] >> 4) & 3);
+        o.ysel = (uint8_t)((w[1] >> 13) & 3);
+        o.flags0 = (uint8_t)(
+            (((w[0] >> 7) & 1) << 0) | (((w[1] >> 15) & 1) << 1) |
+            (((w[1] >> 5) & 1) << 2) | (((w[2] >> 15) & 1) << 3) |
+            (((w[2] >> 14) & 1) << 4) | (((w[2] >> 13) & 1) << 5) |
+            (((w[2] >> 12) & 1) << 6) | (((w[2] >> 7) & 1) << 7));
+        o.flags1 = (uint8_t)(
+            (((w[2] >> 6) & 1) << 0) | (((w[2] >> 3) & 1) << 1) |
+            (((w[2] >> 2) & 1) << 2) | (((w[2] >> 1) & 1) << 3) |
+            (((w[2] >> 0) & 1) << 4) | (((w[3] >> 15) & 1) << 5) |
+            (((w[3] >> 1) & 1) << 6) | (((w[3] >> 0) & 1) << 7));
+        g_scsp_dsp_ops[n++] = o;
+    }
+    g_scsp_dsp_nops = n;
+    g_dsp_dirty = 0;
+}
+
 static void dsp_run(saturn_t *s)
 {
     scsp_t *p = &s->scsp;
-    if (g_dsp_last_step <= 0) { memset(p->dsp.mixs, 0, sizeof p->dsp.mixs); return; }
+    if (g_scsp_dsp_nops <= 0) { memset(p->dsp.mixs, 0, sizeof p->dsp.mixs); return; }
     int32_t acc = 0, shifted = 0, x, y, b, inputs = 0, memval = 0, frc = 0, yreg = 0, adrs = 0;
     uint16_t rbreg = SR(0x402);
     uint32_t rbp = (uint32_t)(rbreg & 0x7F) << 12, rbl = 0x2000u << ((rbreg >> 7) & 3);   /* words */
+    uint32_t dec = p->dsp.dec;
+    const uint16_t *coefs = &p->regs[0x700 >> 1];
+    const uint16_t *madrs = &p->regs[0x780 >> 1];
+    uint8_t *ram = p->ram;
     memset(p->dsp.efreg, 0, sizeof p->dsp.efreg);
-    int last_nz = 0;
-    for (int step = 0; step < g_dsp_last_step; step++) {
-        const uint16_t *w = &p->regs[(0x800 >> 1) + step * 4];
-        if (!(w[0] | w[1] | w[2] | w[3])) continue;
-        last_nz = step + 1;
-        int tra = (w[0] >> 8) & 0x7F, twt = (w[0] >> 7) & 1, twa = w[0] & 0x7F;
-        int xsel = (w[1] >> 15) & 1, ysel = (w[1] >> 13) & 3, ira = (w[1] >> 6) & 0x3F, iwt = (w[1] >> 5) & 1, iwa = w[1] & 0x1F;
-        int table = (w[2] >> 15) & 1, mwt = (w[2] >> 14) & 1, mrd = (w[2] >> 13) & 1, ewt = (w[2] >> 12) & 1;
-        int ewa = (w[2] >> 8) & 0xF, adrl = (w[2] >> 7) & 1, frcl = (w[2] >> 6) & 1, shft = (w[2] >> 4) & 3;
-        int yrl = (w[2] >> 3) & 1, negb = (w[2] >> 2) & 1, zero = (w[2] >> 1) & 1, bsel = w[2] & 1;
-        int nofl = (w[3] >> 15) & 1, coef = (w[3] >> 9) & 0x3F, masa = (w[3] >> 2) & 0x1F, adreb = (w[3] >> 1) & 1, nxadr = w[3] & 1;
+    for (int i = 0; i < g_scsp_dsp_nops; i++) {
+        const scsp_dsp_op_t *o = &g_scsp_dsp_ops[i];
+        const uint8_t f0 = o->flags0, f1 = o->flags1;
 
         /* the previous step's accumulator, shifted and limited */
-        switch (shft) {
+        switch (o->shft) {
         case 0: shifted = acc > 0x7FFFFF ? 0x7FFFFF : acc < -0x800000 ? -0x800000 : acc; break;
         case 1: { int32_t a = acc * 2; shifted = a > 0x7FFFFF ? 0x7FFFFF : a < -0x800000 ? -0x800000 : a; break; }
         case 2: shifted = sx(acc * 2, 24); break;
         default: shifted = sx(acc, 24); break;
         }
 
+        const int ira = o->ira;
         if (ira <= 0x1F) inputs = p->dsp.mems[ira];
         else if (ira <= 0x2F) inputs = sx(p->dsp.mixs[ira - 0x20], 20) << 4;
         else if (ira <= 0x31) inputs = sx(p->dsp.exts[ira - 0x30], 16) << 8;
         else inputs = 0;
         inputs = sx(inputs, 24);
-        if (iwt) p->dsp.mems[iwa] = memval;
+        if (f0 & 0x04) p->dsp.mems[o->iwa] = memval;
 
-        int32_t tval = p->dsp.temp[(tra + p->dsp.dec) & 0x7F];
-        b = bsel ? acc : tval;
-        if (negb) b = -b;
-        if (zero) b = 0;
-        x = xsel ? inputs : tval;
-        switch (ysel) {
+        int32_t tval = p->dsp.temp[(o->tra + dec) & 0x7F];
+        if (f1 & 0x08) b = 0;
+        else {
+            b = (f1 & 0x10) ? acc : tval;
+            if (f1 & 0x04) b = -b;
+        }
+        x = (f0 & 0x02) ? inputs : tval;
+        switch (o->ysel) {
         case 0: y = sx(frc, 13); break;
-        case 1: y = sx((int16_t)p->regs[(0x700 >> 1) + coef] >> 3, 13); break;
+        case 1: y = sx((int16_t)coefs[o->coef] >> 3, 13); break;
         case 2: y = sx(yreg >> 11, 13); break;
         default: y = (yreg >> 4) & 0xFFF; break;
         }
-        if (yrl) yreg = inputs;
+        if (f1 & 0x02) yreg = inputs;
 
-        if (twt) p->dsp.temp[(twa + p->dsp.dec) & 0x7F] = shifted;
-        if (frcl) frc = shft == 3 ? (shifted & 0xFFF) : ((shifted >> 11) & 0x1FFF);
+        if (f0 & 0x01) p->dsp.temp[(o->twa + dec) & 0x7F] = shifted;
+        if (f1 & 0x01) frc = o->shft == 3 ? (shifted & 0xFFF) : ((shifted >> 11) & 0x1FFF);
 
-        if (mrd || mwt) {
-            uint32_t addr = p->regs[(0x780 >> 1) + masa];
-            if (!table) addr += p->dsp.dec;
-            if (adreb) addr += (uint32_t)(adrs & 0xFFF);
-            if (nxadr) addr++;
-            if (!table) addr &= rbl - 1;
+        if (f0 & 0x30) {
+            uint32_t addr = madrs[o->masa];
+            if (!(f0 & 0x08)) addr += dec;
+            if (f1 & 0x40) addr += (uint32_t)(adrs & 0xFFF);
+            if (f1 & 0x80) addr++;
+            if (!(f0 & 0x08)) addr &= rbl - 1;
             else addr &= 0xFFFF;
             uint32_t ba = ((addr + rbp) * 2) & 0x7FFFE;
-            if (mrd) {
-                uint16_t v = (uint16_t)(p->ram[ba] << 8 | p->ram[ba + 1]);
-                memval = nofl ? sx(v, 16) << 8 : dsp_unpack(v);
+            if (f0 & 0x20) {
+                uint16_t v = (uint16_t)(ram[ba] << 8 | ram[ba + 1]);
+                memval = (f1 & 0x20) ? sx(v, 16) << 8 : dsp_unpack(v);
             }
-            if (mwt) {
-                uint16_t v = nofl ? (uint16_t)(shifted >> 8) : dsp_pack(shifted);
-                p->ram[ba] = (uint8_t)(v >> 8);
-                p->ram[ba + 1] = (uint8_t)v;
+            if (f0 & 0x10) {
+                uint16_t v = (f1 & 0x20) ? (uint16_t)(shifted >> 8) : dsp_pack(shifted);
+                ram[ba] = (uint8_t)(v >> 8);
+                ram[ba + 1] = (uint8_t)v;
             }
         }
-        if (adrl) adrs = shft == 3 ? (shifted >> 12) & 0xFFF : (inputs >> 16);
-        if (ewt) p->dsp.efreg[ewa] = (int16_t)(p->dsp.efreg[ewa] + (shifted >> 8));
+        if (f0 & 0x80) adrs = o->shft == 3 ? (shifted >> 12) & 0xFFF : (inputs >> 16);
+        if (f0 & 0x40) p->dsp.efreg[o->ewa] = (int16_t)(p->dsp.efreg[o->ewa] + (shifted >> 8));
 
         acc = (int32_t)(((int64_t)x * y) >> 12) + b;
         acc = sx(acc, 26);
     }
-    p->dsp.dec--;
-    g_dsp_last_step = last_nz;
+    p->dsp.dec = dec - 1;
     memset(p->dsp.mixs, 0, sizeof p->dsp.mixs);
 }
 
@@ -452,13 +501,18 @@ static void generate_sample(saturn_t *s)
         if (p->slot[n].playing) {
             o = slot_sample(s, n);
             uint16_t r11 = SLOT(n, 0x16);
-            int32_t gl, gr;
-            pan_gains((r11 >> 13) & 7, (r11 >> 8) & 0x1F, &gl, &gr);
-            l += ((int64_t)o * gl) >> 16;
-            r += ((int64_t)o * gr) >> 16;
-            uint16_t r10 = SLOT(n, 0x14);
-            int imxl = r10 & 7;
-            if (imxl) p->dsp.mixs[(r10 >> 3) & 0xF] += (o << 4) >> (7 - imxl);    /* 6 dB per step */
+            int dlvl = (r11 >> 13) & 7;
+            if (dlvl) {
+                int32_t gl, gr;
+                pan_gains(dlvl, (r11 >> 8) & 0x1F, &gl, &gr);
+                l += ((int64_t)o * gl) >> 16;
+                r += ((int64_t)o * gr) >> 16;
+            }
+            if (g_scsp_dsp_nops > 0) {
+                uint16_t r10 = SLOT(n, 0x14);
+                int imxl = r10 & 7;
+                if (imxl) p->dsp.mixs[(r10 >> 3) & 0xF] += (o << 4) >> (7 - imxl);    /* 6 dB per step */
+            }
         }
         p->slot[n].out = (int16_t)(o > 32767 ? 32767 : o < -32768 ? -32768 : o);
         p->stack[p->stack_pos & 63] = p->slot[n].out;
@@ -473,8 +527,8 @@ static void generate_sample(saturn_t *s)
         p->dsp.exts[1] = c->cdda_ring[(c->cdda_rd & 8191) * 2 + 1];
         c->cdda_rd++;
     }
-    dsp_run(s);
-    int ef_start = (g_dsp_last_step < 0) ? 16 : 0;
+    if (g_scsp_dsp_nops > 0) dsp_run(s);
+    int ef_start = (g_scsp_dsp_nops <= 0) ? 16 : 0;
     for (int n = ef_start; n < 18; n++) {
         uint16_t e = SLOT(n, 0x16);
         int lvl = (e >> 5) & 7;
@@ -511,6 +565,8 @@ void scsp_run_line(saturn_t *s)
 {
     scsp_t *p = &s->scsp;
     make_tables();
+    if (g_dsp_dirty || (s->line == 0 && memcmp(g_scsp_dsp_raw, &p->regs[0x800 >> 1], sizeof g_scsp_dsp_raw) != 0))
+        dsp_rebuild_cache(p);
     uint64_t master = s->smpc.clock352 ? 28636360u : 26846591u;
     p->sample_frac += (uint32_t)(44100u * (uint32_t)s->cycles_per_line);
     int samples = 0;

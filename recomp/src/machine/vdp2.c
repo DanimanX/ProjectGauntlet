@@ -1121,7 +1121,11 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
 }
 
 #if !defined(_WIN32)
+#ifdef __SWITCH__
+#define VDP2_WORKERS 2
+#else
 #define VDP2_WORKERS 3
+#endif
 typedef struct {
     saturn_t sat_snap;          /* only vdp2 + vdp1.fb/tvmr are populated for async render */
     uint32_t *frame_buf[2];

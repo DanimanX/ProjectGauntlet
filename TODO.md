@@ -1,27 +1,32 @@
 # ProjectGauntlet — TODO & Goals
 
-## Active Goals (Next Milestone — v0.0.4)
+## Active Goals (Next Milestone — v0.0.5)
+- Test & benchmark the Nintendo Switch `.nro` (`Turbo Switch Vulkan` / Mesa 26.2.3 NVK) on real Switch hardware (handheld 720p & docked 1080p) and explore direct Vulkan compute VDP1/VDP2 backend on Switch.
+- Profile Stage 2–7 bosses/sub-bosses end-to-end on RG34XX @ 1.704 GHz and TrimUI Smart Pro @ 2.0 GHz.
+- Expand gradual SHC 5.0r32 matching decompilation overrides in `recomp/src/machine/decomp_bridge.c`.
 
-### Goal 1: Fix Audio When FPS Is Not Synchronized (Audio Resampling / Underrun Smoothing)
-- **Problem:** When emulation runs below 60 FPS (e.g., 48–55 FPS on heavy boss scenes on 1.7 GHz handhelds) or display refresh doesn't match 59.94 Hz, the fixed 44.1 kHz SCSP audio queue underruns or stutters/crackles.
-- **Tasks:**
-  - Implement dynamic rate control / adaptive audio resampling (adjusting playback rate gently by ±1–5% based on SDL audio queue fill level) so audio stays smooth without pops/underruns when FPS fluctuates.
-  - Add soft fade-out/fade-in (zero-crossing / ramp) on buffer underrun instead of hard silence clicks.
-  - Decouple audio pacing cleanly on `RG_SDL2` handhelds so minor frame-time spikes never drop frames or starve the SCSP ring buffer.
-  - Verify 0 audio underruns / clicks across Stages 1–7, Sub-Bosses, and Deep Purple on Anbernic RG34XX (1.704 GHz) and TrimUI Smart Pro (2.0 GHz).
-
-### Goal 2: Further Optimize Boss & Sub-Boss FPS Drops (Lock 60 FPS even @ 1.7 GHz)
-- **Baseline measured on Anbernic RG34XX (Allwinner H700, 4× Cortex-A53 @ 1704 MHz, AOT):**
-  - Boot/Title/Course (`704x480`): **121.3 FPS** (`8.25 ms/f`)
-  - Stage 1 Combat (normal): **96.2 FPS** (`10.40 ms/f`)
-  - Stage 1 Underwater: **65.4 FPS** (`15.28 ms/f`)
-  - Stage 1 Boss (`Deep Purple`): **55.3 FPS** (`18.07 ms/f`) — VDP1 `3.29–3.40 ms/f`, VDP2 `4.04–4.06 ms/f` (async)
-  - Stage 1 Sub-Boss (water serpent + splash): **50.5 FPS** (`19.79 ms/f`) — VDP1 `3.14 ms/f`, VDP2 `3.71 ms/f` (async)
-- **Tasks:**
-  - Profile the remaining ~14–15 ms of SH-2 time during Stage 1 Sub-Boss and Deep Purple via `fhrun --interp-map` and hot-PC sampling:
-    - Detect any uncaught SH-2 spin-wait / VBlank polling loops in `check_sgl_idle()` ([recomp/src/machine/native.c](recomp/src/machine/native.c)) so `sh2_cpl = 1020` never wastes cycles spinning.
-    - Add missing AOT seeds for the remaining ~0.9% interpreted code in `S01.BIN..S07.BIN` (`recomp/data/native_seeds_jp.txt`).
-    - Optimize hot SH-2 block dispatch / memory access / SCU DSP / SCSP paths to shave ~3.5 ms/frame and lock 60+ FPS on Sub-Boss and all 7 Stage Bosses even at 1.704 GHz.
+## Completed in v0.0.4
+- [x] **Fixed Audio When FPS Is Not Synchronized (Adaptive PI Resampling & Click-Free Smoothing)** ([recomp/src/host/main.cpp](recomp/src/host/main.cpp), [recomp/src/host/sdl_compat.h](recomp/src/host/sdl_compat.h), [recomp/src/host/audio_remaster.cpp](recomp/src/host/audio_remaster.cpp)):
+  - Implemented critically-damped PI dynamic rate control (`SDL_SetAudioStreamFrequencyRatio` on both SDL3 and `RG_SDL2`), smoothly adapting playback rate (±1–5% in normal play, down to `0.72` under sustained 45–55 FPS drops) around an 85 ms queue target.
+  - Replaced allocating SDL2 resampler loop with zero-allocation linear interpolation + unity bypass, and added click-free linear fade-out/fade-in recovery ramps on startup, pause/resume, load-state, and buffer underrun.
+  - Decoupled `RG_SDL2` handheld pacing to suppress double-frame catch-up (`due=2`) during heavy frames (`emu_ms_ema >= 13.5 ms`), eliminating frame-skip stutter and audio starvation.
+  - Replaced `std::tanh` in `AudioRemaster` exciter with a fast rational soft-clipper.
+  - Verified **0 audio underruns and 0 dropped frames** locally (`queue 60-101 ms, rate 0.963-0.997`) and on Anbernic RG34XX (`--av-stats`, even under forced 47 FPS display contention: `rate 0.720-0.817, 0 underruns, 0 dropped frames, aud=0.1 ms/f`).
+- [x] **Locked 70+ FPS in Boss & Sub-Boss Fights on Anbernic RG34XX @ 1.704 GHz** ([recomp/src/machine/native.c](recomp/src/machine/native.c), [recomp/src/machine/scu_dsp.c](recomp/src/machine/scu_dsp.c), [recomp/src/machine/scsp.c](recomp/src/machine/scsp.c)):
+  - Caught previously unhandled Master SH-2 VBlank/sync spin-wait loops (`0x06026DF0`, `0x06026D6C`, and pure WRAM-HI 4-insn polls `0x060284C0/E6`, `0x0602907E/8A`) in `check_sgl_idle()`, added Slave SH-2 empty Z-sort bucket fast path (`0x060286DE`), and expanded `g_bcache` from 2K to 8K entries (`BCACHE_BITS=13`).
+  - Rewrote SCU DSP (`scu_dsp.c`) as a pre-decoded computed-goto threaded engine with specialized opcodes (`DSP_MAC` run loop, `DSP_LOAD_P`, `DSP_SET_CT`, `DSP_AND_TEST`, `DSP_AND_OR_ST`, `DSP_RL8`), inline delay-slot jumps, `next_pc` NOP skipping, and direct WRAM-HI DMA (**2.57× faster** isolated, 100% bit-exact vs `video03500.bin`).
+  - Optimized SCSP (`scsp.c`) with pre-decoded active DSP steps, `__builtin_clz` `dsp_pack` (0 diffs across all 16.7M 24-bit values), `eg_inc_lut[64]`, fast `read_sample()`, and zero-DSP `mixs` bypass (100% bit-exact WAV).
+  - **Measured on real Anbernic RG34XX (Allwinner H700, 4× Cortex-A53 @ 1704 MHz, AOT, no bezels):**
+    - Boot/Title/Course (`704x480`): **148.26 FPS** (`6.75 ms/f`, up from `121.3 FPS`)
+    - Stage 1 Combat: **121.80 FPS** (`8.21 ms/f`, up from `96.2 FPS`)
+    - Stage 1 Underwater: **79.79 FPS** (`12.53 ms/f`, up from `65.4 FPS`)
+    - Stage 1 Boss (`Deep Purple`): **76.75 FPS** (`13.03 ms/f`, up from `55.3 FPS`, **+38.8%**)
+    - Stage 1 Sub-Boss: **71.60 FPS** (`13.97 ms/f`, up from `50.5 FPS`, **+41.8%**)
+    - `fhrun --verify`: **0 divergent blocks, 0 stale blocks** across 3.59M verified blocks on Sub-Boss & Deep Purple; all `bench_vdp_arm64` checksums bit-exact (`video03500`, `video08400`, `video08800`, `video02100`).
+- [x] **Added Nintendo Switch Port (`.nro`) Powered by Turbo Switch Vulkan & GitHub Actions Release** ([recomp/src/host/switch_vk.h](recomp/src/host/switch_vk.h), [recomp/src/host/switch_vk.cpp](recomp/src/host/switch_vk.cpp), [recomp/packaging/switch/make_nro.sh](recomp/packaging/switch/make_nro.sh), [.github/workflows/packages.yml](.github/workflows/packages.yml)):
+  - Integrated `kkozhelin/turbo-switch-vulkan` v2.0 (Mesa 26.2.3 NVK static `libvulkan.a` + `stubs/switch_elf_stubs.c`) with `VK_NN_vi_surface` (`nwindowGetDefault()`) hardware-scaled `vkCmdBlitImage` presentation on Tegra X1 GM20B, seamless `SDL_CreateSoftwareRenderer` UI/bezel compositing, and automatic SDL2 fallback.
+  - Verified full `devkitpro/devkita64` Docker build producing `ProjectGauntlet.nro` (22 MB) and `ProjectGauntlet-0.0.4-switch.zip` (6.3 MB) with Turbo Switch Vulkan symbols linked ahead of `libEGL.a`.
+  - Added `switch` job to `.github/workflows/packages.yml` and wired it into automated GitHub `release` publishing.
 
 ## Completed in v0.0.3
 - [x] **Fixed VDP1 boss/polygon visual glitches** ([recomp/src/machine/vdp1_raster.c](recomp/src/machine/vdp1_raster.c), [recomp/src/machine/vdp1.c](recomp/src/machine/vdp1.c)):

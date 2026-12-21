@@ -35,6 +35,12 @@ extern "C" {
 #include "cdda_player.h"
 #include "subtitles.h"
 #include "tex_pack.h"
+#ifdef __SWITCH__
+#include <switch.h>
+#ifdef FH_SWITCH_VULKAN
+#include "switch_vk.h"
+#endif
+#endif
 #ifndef FH_VERSION
 #define FH_VERSION "dev"
 #endif
@@ -114,7 +120,20 @@ static std::string find_alt_disc(const Settings& st, const std::string& primary_
 static std::string g_data_dir;
 static std::vector<std::string> g_abs_args;
 static void enter_data_dir(int& argc, char**& argv) {
-#ifdef FH_PACKAGE
+#ifdef __SWITCH__
+    std::error_code ec;
+    fs::path dir = "sdmc:/switch/ProjectGauntlet";
+    if (argc > 0 && argv && argv[0] && std::strncmp(argv[0], "sdmc:/", 6) == 0) {
+        fs::path p = fs::path(argv[0]).parent_path();
+        if (!p.empty()) dir = p;
+    }
+    fs::create_directories(dir / "disc", ec);
+    fs::create_directories(dir / "bios", ec);
+    fs::create_directories(dir / "states", ec);
+    fs::current_path(dir, ec);
+    if (!ec) g_data_dir = dir.string();
+    (void)argc; (void)argv;
+#elif defined(FH_PACKAGE)
     std::error_code ec;
     const char* base = SDL_GetBasePath();
     fs::path exe = base ? fs::path(base) : fs::current_path(ec);
@@ -653,19 +672,47 @@ int main(int argc, char** argv) {
     };
     sync_machine_settings();
 
+    void* gpu_dev = nullptr;
+    SDL_Window* win = nullptr;
+    SDL_Renderer* ren = nullptr;
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+    SwitchVkPresenter sw_vk;
+    SDL_Surface* sw_surf = nullptr;
+    if (sw_vk.init(benchmark)) {
+        SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
+    }
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
     const int init_h = 240 * st.window_scale;
     const int init_w = (st.bezel || st.aspect == 2 || st.aspect == 3) ? init_h * 16 / 9 : init_h * 4 / 3;
-    SDL_Window* win = SDL_CreateWindow("Thunder Force V - ProjectGauntlet " FH_VERSION, init_w, init_h,
-                                       SDL_WINDOW_RESIZABLE | (st.fullscreen ? RG_WINDOW_FULLSCREEN : 0));
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+    if (sw_vk.active()) {
+        sw_surf = SDL_CreateRGBSurfaceWithFormat(0, 1280, 720, 32, SDL_PIXELFORMAT_ABGR8888);
+        if (sw_surf) ren = SDL_CreateSoftwareRenderer(sw_surf);
+        if (!ren) {
+            std::fprintf(stderr, "switch_vk: software UI surface failed, falling back to SDL2\n");
+            if (sw_surf) { SDL_FreeSurface(sw_surf); sw_surf = nullptr; }
+            sw_vk.shutdown();
+        }
+    }
+    if (!sw_vk.active()) {
+        win = SDL_CreateWindow("Thunder Force V - ProjectGauntlet " FH_VERSION, init_w, init_h,
+                               SDL_WINDOW_RESIZABLE | (st.fullscreen ? RG_WINDOW_FULLSCREEN : 0));
+        if (!win) { std::fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
+        ren = create_renderer(win, st.renderer, &gpu_dev);
+        if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
+    }
+#else
+    win = SDL_CreateWindow("Thunder Force V - ProjectGauntlet " FH_VERSION, init_w, init_h,
+                           SDL_WINDOW_RESIZABLE | (st.fullscreen ? RG_WINDOW_FULLSCREEN : 0));
     if (!win) { std::fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
-    void* gpu_dev = nullptr;
-    SDL_Renderer* ren = create_renderer(win, st.renderer, &gpu_dev);
+    ren = create_renderer(win, st.renderer, &gpu_dev);
     if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
+#endif
     /* Software video on handhelds (RG_SDL2) paces via frames_due(); disabling VSync avoids
      * snapping 45-55 fps down to 30/20 fps on 60 Hz panels. */
 #ifdef RG_SDL2
-    SDL_SetRenderVSync(ren, 0);
+    if (win) SDL_SetRenderVSync(ren, 0);
 #else
     SDL_SetRenderVSync(ren, benchmark ? 0 : 1);
 #endif
@@ -679,6 +726,10 @@ int main(int argc, char** argv) {
     if (gh.on()) std::fprintf(stderr, "video: GPU (%s), %dx\n", SDL_GetGPUDeviceDriver(gh.dev), gh.video.scale());
     else
 #endif
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+    if (sw_vk.active()) std::fprintf(stderr, "video: Turbo Switch Vulkan (%dx%d)\n", sw_vk.output_width(), sw_vk.output_height());
+    else
+#endif
         std::fprintf(stderr, "video: software, renderer %s\n", SDL_GetRendererName(ren));
 
     Frame fr;
@@ -686,7 +737,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bezel artwork not found (assets/bezel/gauntlet_16x9.ini): running without bezel\n");
 
     // Sound: the SCSP mix at 44.1 kHz, scaled by volume and boost, through the optional Audio
-    // Remaster pass (audio_remaster.h), then a soft limiter.
+    // Remaster pass (audio_remaster.h), then a soft limiter, with adaptive dynamic rate control
+    // and click-free fade-in/out recovery so audio stays continuous even during FPS dips or
+    // display refresh mismatch.
     auto audio = (max_frames < 0 || av_stats) ? rg_audio_open(44100) : nullptr;
     if (max_frames < 0 && !audio) std::fprintf(stderr, "audio: %s (running silent)\n", SDL_GetError());
     std::vector<int16_t> pcm(8192 * 2);
@@ -694,6 +747,18 @@ int main(int argc, char** argv) {
     AudioRemaster remaster(44100);             // optional mastering pass (menu: Audio Engine)
     long emu_frames = 0, av_underruns = 0, av_drops = 0, presented = 0;
     int av_qmin = 1 << 30, av_qmax = 0;
+    double av_rmin = 10.0, av_rmax = 0.0;
+    constexpr int kBytesPerSec = 44100 * 4;
+    constexpr int kAudioCenter = kBytesPerSec * 85 / 1000;                 // 85 ms dynamic rate target
+    constexpr int kAudioTarget = kBytesPerSec * 105 / 1000;                // 105 ms pacing ceiling
+    constexpr int kAudioUrgent = kBytesPerSec * 18 / 1000;                 // 18 ms catch-up threshold
+    constexpr int kAudioDropMax = kBytesPerSec * 220 / 1000;               // 220 ms hard latency cap
+    double audio_q_ema = (double)kAudioCenter;
+    double audio_ratio = 1.0;
+    double audio_rate_int = 0.0;
+    double emu_ms_ema = 10.0;
+    bool audio_fade_in = true;
+    int16_t audio_last_l = 0, audio_last_r = 0;
     auto push_audio = [&]() {
         const int n = scsp_take_samples(sat, pcm.data(), (int)pcm.size() / 2);
         if (!audio || n <= 0) return;
@@ -712,19 +777,67 @@ int main(int argc, char** argv) {
             av_qmin = std::min(av_qmin, q);
             av_qmax = std::max(av_qmax, q);
         }
-        if (q > 44100 * 4 / 5) { av_drops++; return; }                   // over ~200 ms behind: drop to keep latency
+        if (q > kAudioDropMax) {
+            av_drops++;
+            audio_fade_in = true;
+            return;
+        }
+        // Smooth critically-damped PI dynamic rate control: absorbs 59.94/60 Hz display
+        // mismatch (±1–5% in normal play) and sustained FPS dips down to 45 FPS without underruns.
+        if (!benchmark) {
+            const double alpha = (q < (int)audio_q_ema) ? 0.20 : 0.12;
+            audio_q_ema += alpha * ((double)q - audio_q_ema);
+            const double err = (audio_q_ema - (double)kAudioCenter) / (double)kAudioCenter;
+            audio_rate_int = std::clamp(audio_rate_int + err * 0.0025, -0.28, 0.05);
+            double want = std::clamp(1.0 + err * 0.12 + audio_rate_int, 0.72, 1.05);
+            const double max_step = (q < kAudioCenter / 3) ? 0.010 : 0.003;
+            audio_ratio = std::clamp(want, audio_ratio - max_step, audio_ratio + max_step);
+            SDL_SetAudioStreamFrequencyRatio(audio, (float)audio_ratio);
+            if (emu_frames > 60) {
+                av_rmin = std::min(av_rmin, audio_ratio);
+                av_rmax = std::max(av_rmax, audio_ratio);
+            }
+        }
+        // If an underrun occurred, emit a tiny ramped silence cushion and arm a click-free fade-in.
+        if (q == 0 && emu_frames > 5) {
+            static int16_t ramp_pad[735 * 2];                              // ~16.6 ms soft recovery pad
+            const int fade_n = 64;
+            for (int i = 0; i < fade_n; i++) {
+                const float g = 1.0f - (float)(i + 1) / (float)fade_n;
+                ramp_pad[i * 2 + 0] = (int16_t)((float)audio_last_l * g);
+                ramp_pad[i * 2 + 1] = (int16_t)((float)audio_last_r * g);
+            }
+            std::memset(&ramp_pad[fade_n * 2], 0, (size_t)(735 - fade_n) * 4);
+            SDL_PutAudioStreamData(audio, ramp_pad, (int)sizeof ramp_pad);
+            audio_fade_in = true;
+        }
+        if (audio_fade_in) {
+            const int ramp = std::min(n, 256);                             // ~5.8 ms click-free fade-in
+            for (int i = 0; i < ramp; i++) {
+                const float g = (float)i / (float)ramp;
+                pcm[i * 2 + 0] = (int16_t)((float)pcm[i * 2 + 0] * g);
+                pcm[i * 2 + 1] = (int16_t)((float)pcm[i * 2 + 1] * g);
+            }
+            audio_fade_in = false;
+        }
+        audio_last_l = pcm[(n - 1) * 2 + 0];
+        audio_last_r = pcm[(n - 1) * 2 + 1];
         SDL_PutAudioStreamData(audio, pcm.data(), n * 4);
     };
     // Pacing: the machine makes 735 samples (1/60 s) per frame, so it runs to the audio
     // clock: a frame whenever less than kAudioTarget is queued, whatever the display's
-    // refresh rate (vsync only decides how often the picture is shown). Without an audio
-    // device it follows the wall clock at 60 Hz.
-    constexpr int kAudioTarget = 44100 * 4 * 120 / 1000;                   // 120 ms
-    constexpr int kAudioUrgent = 44100 * 4 * 5 / 1000;                     // 5 ms: catch up only near underrun
+    // refresh rate. On handhelds (RG_SDL2), avoid double-frame catch-up (due=2) when frames
+    // are heavy so minor dips stay smooth while adaptive resampling prevents underruns.
     auto prefill_audio = [&]() {
         if (!audio) return;
-        static const int16_t silence[735 * 2 * 6] = {};                    // ~100 ms silence cushion
+        static const int16_t silence[735 * 2 * 5] = {};                    // ~83 ms silence cushion
+        SDL_SetAudioStreamFrequencyRatio(audio, 1.0f);
         SDL_PutAudioStreamData(audio, silence, sizeof silence);
+        audio_q_ema = (double)kAudioCenter;
+        audio_ratio = 1.0;
+        audio_rate_int = 0.0;
+        audio_fade_in = true;
+        audio_last_l = audio_last_r = 0;
     };
     prefill_audio();
     const double kFrameNs = 1e9 * 735.0 / 44100.0;
@@ -734,7 +847,12 @@ int main(int argc, char** argv) {
         if (benchmark) return 1;
         if (audio) {
             const int q = SDL_GetAudioStreamQueued(audio);
+#ifdef RG_SDL2
+            if (q < kAudioUrgent && emu_ms_ema < 13.5) return 2;
+            return q < kAudioTarget ? 1 : 0;
+#else
             return q < kAudioUrgent ? 2 : q < kAudioTarget ? 1 : 0;
+#endif
         }
         const Uint64 now = SDL_GetTicksNS();
         if (!wall_t0) wall_t0 = now;
@@ -885,6 +1003,9 @@ int main(int argc, char** argv) {
     };
 #endif
     while (running) {
+#ifdef __SWITCH__
+        if (!appletMainLoop()) { running = false; break; }
+#endif
         if (events_hz > 0) {
             // event times in ticks of 1/HZ s of wall-clock time, whatever the display's refresh rate
             const long tick = (long)((double)(SDL_GetTicksNS() - loop_t0) * events_hz / 1e9);
@@ -966,7 +1087,10 @@ int main(int argc, char** argv) {
 #ifdef RG_SDL2
             emu_wait();
 #endif
-            if (audio) rg_audio_pause(audio, menu);
+            if (audio) {
+                rg_audio_pause(audio, menu);
+                if (!menu) audio_fade_in = true;
+            }
             // the key that closed the menu (Enter, Esc...) must not reach the game as well
             if (!menu) std::memset(g_keys, 0, sizeof g_keys);
             menu_was = menu;
@@ -979,7 +1103,7 @@ int main(int argc, char** argv) {
         const int due = menu ? 0 : frames_due();
 #ifdef RG_SDL2
         if (due == 0 && !menu && !benchmark && !rec_dir) {
-            SDL_Delay(2);
+            SDL_Delay(1);
             continue;
         }
         for (int k = 0; k < due && running; k++) {
@@ -1025,6 +1149,7 @@ int main(int argc, char** argv) {
                 subs.update(sat->cdb.playing_file, ms, st.text_lang, st.subtitles);
             }
             emu_frames++;
+            emu_ms_ema += 0.15 * ((double)t_emu_ns / 1e6 - emu_ms_ema);
             const Uint64 ta0 = SDL_GetTicksNS();
             push_audio();
             t_aud_ns += SDL_GetTicksNS() - ta0;
@@ -1068,6 +1193,7 @@ int main(int argc, char** argv) {
                 subs.update(sat->cdb.playing_file, ms, st.text_lang, st.subtitles);
             }
             emu_frames++;
+            emu_ms_ema += 0.15 * ((double)t_emu_ns / 1e6 - emu_ms_ema);
             const Uint64 ta0 = SDL_GetTicksNS();
             push_audio();
             t_aud_ns += SDL_GetTicksNS() - ta0;
@@ -1096,6 +1222,20 @@ int main(int argc, char** argv) {
 #endif
 
         int ow = 0, oh = 0;
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+        const bool vk_fast = sw_vk.active() && !menu && !st.bezel && st.scanlines == 0 &&
+                             osd.empty() && !st.show_fps && fr.live &&
+                             (fr.direct_px || !fr.px.empty()) && !rec_dir && !shot;
+        if (vk_fast) {
+            ow = sw_vk.output_width();
+            oh = sw_vk.output_height();
+            const SDL_FRect dst = fr.game_rect(ow, oh, st);
+            const Uint64 tp0 = SDL_GetTicksNS();
+            const uint32_t* src_px = fr.direct_px ? fr.direct_px : fr.px.data();
+            sw_vk.present(src_px, fr.gw, fr.gh, fr.gw, true, dst, st.linear);
+            t_pres_ns = SDL_GetTicksNS() - tp0;
+        } else {
+#endif
         SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
         const float t = (float)((double)(SDL_GetTicksNS() - t_start) / 1e9);
         SDL_Texture* gpu_pic = nullptr;
@@ -1161,8 +1301,22 @@ int main(int argc, char** argv) {
             if (tt) SDL_DestroyTexture(tt);
         }
         const Uint64 tp0 = SDL_GetTicksNS();
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+        if (sw_vk.active() && sw_surf) {
+            SDL_RenderPresent(ren);
+            const SDL_FRect full{0, 0, (float)sw_vk.output_width(), (float)sw_vk.output_height()};
+            sw_vk.present(static_cast<const uint32_t*>(sw_surf->pixels),
+                          sw_surf->w, sw_surf->h, sw_surf->pitch / 4, false, full, true);
+        } else {
+            SDL_RenderPresent(ren);
+        }
+#else
         SDL_RenderPresent(ren);
+#endif
         t_pres_ns = SDL_GetTicksNS() - tp0;
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+        }
+#endif
         presented++;
         if (benchmark || av_stats) {
             static double acc_emu = 0, acc_aud = 0, acc_draw = 0, acc_pres = 0;
@@ -1200,8 +1354,9 @@ int main(int argc, char** argv) {
     if (av_stats) {
         const double secs = (double)(SDL_GetTicksNS() - t_start) / 1e9;
         std::fprintf(stderr, "av: %.1f s, %ld machine frames (%.2f per s), %ld shown (%.1f per s); audio %s: "
-                     "queue %.0f-%.0f ms, %ld underruns, %ld dropped frames\n", secs, emu_frames, emu_frames / secs,
+                     "queue %.0f-%.0f ms, rate %.3f-%.3f, %ld underruns, %ld dropped frames\n", secs, emu_frames, emu_frames / secs,
                      presented, presented / secs, audio ? "on" : "off", av_qmax ? av_qmin / 176.4 : 0.0, av_qmax / 176.4,
+                     av_rmax > 0.0 ? av_rmin : 1.0, av_rmax > 0.0 ? av_rmax : 1.0,
                      av_underruns, av_drops);
     }
     if (pad_log) std::fclose(pad_log);
@@ -1213,10 +1368,14 @@ int main(int argc, char** argv) {
     for (SDL_Gamepad* g : pads) SDL_CloseGamepad(g);
     fr.release();
     SDL_DestroyRenderer(ren);
+#if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
+    if (sw_surf) SDL_FreeSurface(sw_surf);
+    sw_vk.shutdown();
+#endif
 #ifndef RG_SDL2
     if (gpu_dev) SDL_DestroyGPUDevice((SDL_GPUDevice*)gpu_dev);
 #endif
-    SDL_DestroyWindow(win);
+    if (win) SDL_DestroyWindow(win);
     SDL_Quit();
     native_detach(sat);
     saturn_destroy(sat);

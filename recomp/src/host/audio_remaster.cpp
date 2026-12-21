@@ -172,10 +172,10 @@ void AudioRemaster::process(const int16_t* in_lr, float* out_lr, size_t frames, 
         float rr = eq_high_[1].tick(eq_mid_[1].tick(eq_low_[1].tick(dc_r)));
 
         // 3. Harmonic Exciter (synthesizes crisp upper harmonics on >3.6 kHz band)
-        const float hi_l = exc_hp_[0].tick(rl);
-        const float hi_r = exc_hp_[1].tick(rr);
-        rl += 0.10f * std::tanh(hi_l * 2.2f);
-        rr += 0.10f * std::tanh(hi_r * 2.2f);
+        const float hi_l = exc_hp_[0].tick(rl) * 2.2f;
+        const float hi_r = exc_hp_[1].tick(rr) * 2.2f;
+        rl += 0.10f * (hi_l / (1.0f + std::fabs(hi_l)));
+        rr += 0.10f * (hi_r / (1.0f + std::fabs(hi_r)));
 
         // 4. Bass-safe Mid/Side Stereo Widener
         const float mid = 0.5f * (rl + rr);

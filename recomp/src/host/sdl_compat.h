@@ -49,7 +49,9 @@ static inline void rg_audio_clear(SDL_AudioStream* s) { SDL_ClearAudioStream(s);
 #include <SDL_main.h>
 #endif
 #include <cstdarg>
+#ifndef __SWITCH__
 #include <dlfcn.h>
+#endif
 #include <cstdio>
 #include <chrono>
 #include <cstring>
@@ -120,8 +122,12 @@ static inline SDL_Window* rg_create_window(const char* title, int w, int h, Uint
 // when missing, the renderer is created with vsync on (the handheld profile always runs with vsync).
 typedef int (*rg_vsync_fn)(SDL_Renderer*, int);
 static inline rg_vsync_fn rg_vsync_ptr(void) {
+#ifdef __SWITCH__
+    return SDL_RenderSetVSync;
+#else
     static const rg_vsync_fn f = (rg_vsync_fn)dlsym(RTLD_DEFAULT, "SDL_RenderSetVSync");
     return f;
+#endif
 }
 static inline int rg_set_vsync(SDL_Renderer* r, int on) {
     if (rg_vsync_fn f = rg_vsync_ptr()) return f(r, on);
@@ -219,26 +225,28 @@ struct RgAudio {
     SDL_AudioDeviceID dev = 0;
     double ratio = 1.0, pos = 0.0;
     int16_t prev[2] = {0, 0};
+    std::vector<int16_t> buf;
 };
 #define SDL_AudioStream RgAudio
 static inline RgAudio* rg_audio_open(int hz) {
     SDL_AudioSpec want, have;
     SDL_zero(want);
-    want.freq = hz; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024;
+    want.freq = hz; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512;
     const SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (!dev) return nullptr;
     RgAudio* a = new RgAudio;
     a->dev = dev;
-    {   // SDL2's queue starts empty and the host paces itself on the wall clock, so start with ~70 ms of silence as slack
-        std::vector<int16_t> pad((size_t)hz * 70 / 1000 * 2, 0);
-        SDL_QueueAudio(dev, pad.data(), (Uint32)(pad.size() * sizeof(int16_t)));
-    }
+    a->buf.reserve(4096);
     SDL_PauseAudioDevice(dev, 0);
     return a;
 }
 static inline int SDL_GetAudioStreamQueued(RgAudio* a) { return (int)SDL_GetQueuedAudioSize(a->dev); }
 static inline void rg_audio_pause(RgAudio* a, bool pause) { SDL_PauseAudioDevice(a->dev, pause ? 1 : 0); }
-static inline void rg_audio_clear(RgAudio* a) { SDL_ClearQueuedAudio(a->dev); }
+static inline void rg_audio_clear(RgAudio* a) {
+    SDL_ClearQueuedAudio(a->dev);
+    a->pos = 0.0;
+    a->prev[0] = a->prev[1] = 0;
+}
 static inline SDL_Event rg_key_event(SDL_Scancode sc, bool down) {
     SDL_Event e{};
     e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
@@ -254,25 +262,58 @@ static inline SDL_Event rg_pad_event(int button, bool down) {
     e.cbutton.state = down ? SDL_PRESSED : SDL_RELEASED;
     return e;
 }
-static inline void SDL_SetAudioStreamFrequencyRatio(RgAudio* a, float r) { a->ratio = r; }
+static inline void SDL_SetAudioStreamFrequencyRatio(RgAudio* a, float r) {
+    if (r < 0.70f) r = 0.70f;
+    else if (r > 1.20f) r = 1.20f;
+    a->ratio = (double)r;
+}
 static inline void SDL_PutAudioStreamData(RgAudio* a, const void* data, int bytes) {
     const int16_t* in = (const int16_t*)data;
     const int frames = bytes / 4;
     if (frames <= 0) return;
-    static std::vector<int16_t> out;
-    out.clear();
-    auto s = [&](int i, int ch) -> double { return i == 0 ? (double)a->prev[ch] : (double)in[(size_t)(i - 1) * 2 + (size_t)ch]; };
-    double pos = a->pos;
-    while (pos < frames) {   // ratio > 1 consumes input faster = plays faster (same meaning as SDL3's frequency ratio)
-        const int i = (int)pos;
-        const double f = pos - i;
-        for (int ch = 0; ch < 2; ch++) out.push_back((int16_t)(s(i, ch) + (s(i + 1, ch) - s(i, ch)) * f));
-        pos += a->ratio;
+    const double ratio = a->ratio;
+    // Fast exact 1:1 bypass when ratio is unity and fractional phase is zero
+    if (ratio == 1.0 && a->pos == 0.0) {
+        a->prev[0] = in[(size_t)(frames - 1) * 2];
+        a->prev[1] = in[(size_t)(frames - 1) * 2 + 1];
+        SDL_QueueAudio(a->dev, data, (Uint32)(frames * 4));
+        return;
     }
-    a->pos = pos - frames;
+    const size_t est = (size_t)((double)frames / ratio) + 8;
+    a->buf.resize(est * 2);
+    int16_t* dst = a->buf.data();
+    size_t out_n = 0;
+    const int16_t p0 = a->prev[0], p1 = a->prev[1];
+    double pos = a->pos;
+    while (pos < (double)frames) {   // ratio > 1 consumes input faster = plays faster (same meaning as SDL3)
+        const int i = (int)pos;
+        const float f = (float)(pos - (double)i);
+        float l0, r0, l1, r1;
+        if (i == 0) {
+            l0 = (float)p0; r0 = (float)p1;
+            l1 = (float)in[0]; r1 = (float)in[1];
+        } else {
+            const size_t idx0 = (size_t)(i - 1) * 2;
+            l0 = (float)in[idx0]; r0 = (float)in[idx0 + 1];
+            if (i < frames) {
+                l1 = (float)in[idx0 + 2]; r1 = (float)in[idx0 + 3];
+            } else {
+                l1 = l0; r1 = r0;
+            }
+        }
+        if (out_n >= est) {
+            a->buf.resize((out_n + 64) * 2);
+            dst = a->buf.data();
+        }
+        dst[out_n * 2 + 0] = (int16_t)(l0 + (l1 - l0) * f);
+        dst[out_n * 2 + 1] = (int16_t)(r0 + (r1 - r0) * f);
+        out_n++;
+        pos += ratio;
+    }
+    a->pos = pos - (double)frames;
     a->prev[0] = in[(size_t)(frames - 1) * 2];
     a->prev[1] = in[(size_t)(frames - 1) * 2 + 1];
-    SDL_QueueAudio(a->dev, out.data(), (Uint32)(out.size() * sizeof(int16_t)));
+    if (out_n > 0) SDL_QueueAudio(a->dev, dst, (Uint32)(out_n * 4));
 }
 static inline void SDL_DestroyAudioStream(RgAudio* a) { SDL_CloseAudioDevice(a->dev); delete a; }
 #endif

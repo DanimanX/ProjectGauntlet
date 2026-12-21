@@ -90,9 +90,22 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: portmaster, path: dist/* }
 
+  switch:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nintendo Switch NRO (devkitA64 + Turbo Switch Vulkan)
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w devkitpro/devkita64:latest bash -lc '
+            set -e
+            recomp/packaging/switch/make_nro.sh dist
+            ls -lh dist/*-switch.zip'
+      - uses: actions/upload-artifact@v4
+        with: { name: switch, path: dist/* }
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos, portmaster]
+    needs: [linux, windows, macos, portmaster, switch]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -102,4 +115,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
-            --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC and Linux handhelds, with the functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
+            --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), and Nintendo Switch (.nro with Turbo Switch Vulkan / Mesa 26.2.3 NVK), with adaptive audio resampling, SH-2/SCU DSP/SCSP optimizations, functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
