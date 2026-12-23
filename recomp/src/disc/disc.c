@@ -86,9 +86,13 @@ static int parse_cue(disc_t *d, const char *cue, char *err, size_t errlen)
                 goto fail;
             }
             /* The previous file's length moves the absolute position on. */
-            if (cur_fh && ti >= 0) {
-                long sz = file_size(cur_fh);
-                abs_lba += (uint32_t)(sz / d->track[ti].raw_size);
+            if (cur_fh) {
+                if (ti >= 0) {
+                    long sz = file_size(cur_fh);
+                    abs_lba += (uint32_t)(sz / d->track[ti].raw_size);
+                }
+                fclose(cur_fh);
+                cur_fh = NULL;
             }
             snprintf(name, sizeof name, "%.*s", (int)(q2 - q1 - 1), q1 + 1);
             {

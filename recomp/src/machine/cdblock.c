@@ -301,8 +301,9 @@ void cdb_line(saturn_t *s)
                 }
                 deliver_sector(s, c->fad);
             } else {
-                /* CD-DA plays at 1x whatever the data speed: wait while the mixer has enough */
-                if (((c->cdda_wr - c->cdda_rd) & 0xFFFFFFFFu) > 8192 - 588) break;
+                /* CD-DA plays at 1x whatever the data speed: keep a tight 2-sector (~26 ms)
+                 * buffer ahead of SCSP so c->fad stays accurate and track switches don't bleed. */
+                if (((c->cdda_wr - c->cdda_rd) & 0xFFFFFFFFu) >= 588u * 2u) break;
                 int16_t rep[588 * 2];
                 uint32_t tr_start = (tr != 0xFF && tr <= s->disc->ntracks) ? (s->disc->track[tr - 1].start_lba + LEAD) : LEAD;
                 uint32_t sec_off = c->fad >= tr_start ? c->fad - tr_start : 0;
@@ -491,14 +492,15 @@ static void execute(saturn_t *s)
             for (int p = 0; p < CDB_PARTS; p++) part_clear(s, p);
             reset_filters(s);
             c->cd_conn = 0xFF;
-            c->play_type = 0;
         }
+        c->play_type = 0;
+        c->cdda_rd = c->cdda_wr = 0;
         c->speed = (cr[0] & 0x10) ? 1 : 2;
         c->status = ST_PAUSE;
         report(s, cur_status(s));
         set_hirq |= HIRQ_ESEL;
         break;
-    case 0x05: c->status = ST_OPEN; report(s, cur_status(s)); break;
+    case 0x05: c->play_type = 0; c->cdda_rd = c->cdda_wr = 0; c->status = ST_OPEN; report(s, cur_status(s)); break;
     case 0x06: {                                                        /* end data transfer */
         uint32_t words = c->xfer_type != XF_NONE ? c->xfer_total_words : 0xFFFFFF;
         xfer_end(s);
@@ -514,7 +516,10 @@ static void execute(saturn_t *s)
         if (p24 != 0xFFFFFF) {
             if (sfad) c->play_start = st;
             else c->play_start = track_start_fad(s, (int)(st >> 8) ? (int)(st >> 8) : 1);
-            if (!(mode & 0x80)) c->fad = c->play_start;
+            if (!(mode & 0x80)) {
+                c->fad = c->play_start;
+                c->cdda_rd = c->cdda_wr = 0;
+            }
         }
         if (q24 != 0xFFFFFF) {
             if (efad) c->play_end = c->play_start + en;
@@ -538,6 +543,7 @@ static void execute(saturn_t *s)
             c->play_type = 0;
             c->status = ST_PAUSE;
         }
+        c->cdda_rd = c->cdda_wr = 0;
         report(s, cur_status(s));
         break;
     }
@@ -800,13 +806,14 @@ static void execute(saturn_t *s)
             c->play_end = c->fs_entry[id].lba + LEAD + secs;
             c->play_max_repeat = 0; c->play_repeat = 0;
             c->play_type = 1;
+            c->cdda_rd = c->cdda_wr = 0;
             c->status = ST_PLAY;
         }
         report(s, cur_status(s));
         break;
     }
     case 0x75:
-        c->play_type = 0; c->status = ST_PAUSE;
+        c->play_type = 0; c->cdda_rd = c->cdda_wr = 0; c->status = ST_PAUSE;
         report(s, cur_status(s)); set_hirq |= HIRQ_EFLS;
         break;
     case 0xE0:

@@ -110,9 +110,9 @@ void scsp_reg_write(saturn_t *s, uint32_t off, uint16_t v, uint16_t mask)
         return;
     }
     switch (off) {
-    case R_TIMA: p->timer_count[0] = nv & 0xFF; break;
-    case R_TIMB: p->timer_count[1] = nv & 0xFF; break;
-    case R_TIMC: p->timer_count[2] = nv & 0xFF; break;
+    case R_TIMA: if (mask & 0xFF) p->timer_count[0] = nv & 0xFF; break;
+    case R_TIMB: if (mask & 0xFF) p->timer_count[1] = nv & 0xFF; break;
+    case R_TIMC: if (mask & 0xFF) p->timer_count[2] = nv & 0xFF; break;
     case R_SCIEB: p->scieb = nv & 0x7FF; update_68k_irq(s); break;
     case R_SCIPD:
         if (v & mask & 0x20) { p->scipd |= 0x20; update_68k_irq(s); }       /* CPU-requested interrupt */
@@ -188,15 +188,17 @@ static void key_on_off(saturn_t *s)
     for (int n = 0; n < 32; n++) {
         uint16_t r0 = SLOT(n, 0);
         int kb = (r0 >> 11) & 1;
-        if (kb && (!p->slot[n].playing || p->slot[n].eg_state == EG_RELEASE)) {
+        if (kb && !p->slot[n].keyed) {
+            p->slot[n].keyed = 1;
             p->slot[n].playing = 1;
             p->slot[n].pos = 0;
             p->slot[n].dir = 1;
             p->slot[n].eg_frac = 0;
             if (SLOT(n, 0x08) & 0x20) { p->slot[n].att = 0; p->slot[n].eg_state = EG_DECAY1; }   /* EGHOLD */
             else { p->slot[n].att = 0x3FF; p->slot[n].eg_state = EG_ATTACK; }
-        } else if (!kb && p->slot[n].playing) {
-            p->slot[n].eg_state = EG_RELEASE;
+        } else if (!kb && p->slot[n].keyed) {
+            p->slot[n].keyed = 0;
+            if (p->slot[n].playing) p->slot[n].eg_state = EG_RELEASE;
         }
     }
 }
@@ -286,8 +288,13 @@ static int32_t slot_sample(saturn_t *s, int n)
     } else v = 0;
 
     eg_step(s, n);
-    int units = p->slot[n].att + ((r6 & 0xFF) << 2);
-    int32_t out = units >= 1024 ? 0 : (int32_t)(((int64_t)v * gain_q16[units]) >> 16);
+    int32_t out;
+    if (r6 & 0x1000) {                                  /* SDIR: bypass EG and TL */
+        out = v;
+    } else {
+        int units = p->slot[n].att + ((r6 & 0xFF) << 2);
+        out = units >= 1024 ? 0 : (int32_t)(((int64_t)v * gain_q16[units]) >> 16);
+    }
 
     /* advance the address */
     int oct = oct_of(pitch);
@@ -299,21 +306,27 @@ static int32_t slot_sample(saturn_t *s, int n)
     step <<= 1;
 #endif
     if (p->slot[n].dir > 0) {
-        uint32_t pos = p->slot[n].pos + step;
-        if ((int32_t)(pos >> 16) > lea) {
+        uint64_t pos = (uint64_t)p->slot[n].pos + (uint64_t)step;
+        if ((int64_t)(pos >> 16) > (int64_t)lea) {
             switch (lpctl) {
-            case 0: p->slot[n].playing = 0; pos = (uint32_t)lea << 16; break;
+            case 0:
+                p->slot[n].playing = 0;
+                p->slot[n].eg_state = EG_RELEASE;
+                p->slot[n].att = 0x3FF;
+                pos = (uint64_t)(uint32_t)lea << 16;
+                break;
             case 1: {
-                uint32_t len = (uint32_t)(lea - lsa + 1) << 16;
-                pos = ((uint32_t)lsa << 16) + (len ? (pos - ((uint32_t)(lea + 1) << 16)) % len : 0);
+                uint64_t len = (uint64_t)(uint32_t)(lea - lsa + 1) << 16;
+                uint64_t end = (uint64_t)(uint32_t)(lea + 1) << 16;
+                pos = ((uint64_t)(uint32_t)lsa << 16) + (len ? (pos - end) % len : 0);
                 break;
             }
-            case 2: p->slot[n].dir = -1; pos = (uint32_t)lea << 16; break;   /* reverse: LEA back to LSA */
-            default: p->slot[n].dir = -1; pos = (uint32_t)lea << 16; break; /* alternate */
+            case 2: p->slot[n].dir = -1; pos = (uint64_t)(uint32_t)lea << 16; break;   /* reverse: LEA back to LSA */
+            default: p->slot[n].dir = -1; pos = (uint64_t)(uint32_t)lea << 16; break; /* alternate */
             }
         }
-        if ((SLOT(n, 0x0A) & 0x4000) && p->slot[n].eg_state == EG_ATTACK && (int32_t)(pos >> 16) >= lsa) p->slot[n].eg_state = EG_DECAY1;
-        p->slot[n].pos = pos;
+        if ((SLOT(n, 0x0A) & 0x4000) && p->slot[n].eg_state == EG_ATTACK && (int64_t)(pos >> 16) >= lsa) p->slot[n].eg_state = EG_DECAY1;
+        p->slot[n].pos = (uint32_t)pos;
     } else {
         int32_t pos = (int32_t)p->slot[n].pos - (int32_t)step;
         if ((pos >> 16) < lsa) {

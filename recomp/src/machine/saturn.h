@@ -185,6 +185,7 @@ typedef struct {
         uint32_t eg_frac;       /* envelope rate accumulator */
         uint32_t lfo_phase;
         int16_t out;            /* last output (for the sound stack) */
+        uint8_t keyed;          /* latched KYONB state from last KYONEX (fits in struct tail pad) */
     } slot[32];
     int16_t stack[64];          /* sound stack: the last 64 slot outputs, read by FM modulation */
     uint32_t stack_pos;
