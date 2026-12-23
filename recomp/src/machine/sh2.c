@@ -286,6 +286,196 @@ void sh2_step(sh2_t *c)
     exec_one(c);
 }
 
+int sh2_check_idle(sh2_t *c, uint32_t pc0, int64_t until)
+{
+    if (!c->wram_hi || (pc0 & 0x07F00000u) != 0x06000000u) return 0;
+    const uint8_t *p = &c->wram_hi[pc0 & 0xFFFFEu];
+    /* Pattern 1: pure WRAM-HI 4-insn poll loop:
+     *   mov.l @(disp,pc), rN; mov.{b,w,l} @rN, r0; tst r0, r0; bf/bt -5
+     * (e.g., 0x060284C0, 0x060284E6, 0x0602907E, 0x0602908A). */
+    if ((p[0] & 0xF0u) == 0xD0u && p[2] == 0x60u && p[4] == 0x20u && p[5] == 0x08u &&
+        (p[6] == 0x8Bu || p[6] == 0x89u) && p[7] == 0xFBu) {
+        const uint32_t rn = p[0] & 0x0Fu;
+        const uint32_t sz = p[3] & 0x0Fu;
+        if (((uint32_t)(p[3] >> 4) == rn) && sz <= 2u) {
+            const uint32_t lit = ((pc0 + 4u) & ~3u) + (uint32_t)p[1] * 4u;
+            const uint8_t *lp = &c->wram_hi[lit & 0xFFFFCu];
+            const uint32_t a = (uint32_t)lp[0] << 24 | (uint32_t)lp[1] << 16 |
+                               (uint32_t)lp[2] << 8 | (uint32_t)lp[3];
+            if ((a & 0x07F00000u) == 0x06000000u) {
+                uint32_t val;
+                if (sz == 0u) val = (uint32_t)(int32_t)(int8_t)c->wram_hi[a & 0xFFFFFu];
+                else if (sz == 1u) {
+                    const uint8_t *vp = &c->wram_hi[a & 0xFFFFEu];
+                    val = (uint32_t)(int32_t)(int16_t)(vp[0] << 8 | vp[1]);
+                } else {
+                    const uint8_t *vp = &c->wram_hi[a & 0xFFFFCu];
+                    val = (uint32_t)vp[0] << 24 | (uint32_t)vp[1] << 16 |
+                          (uint32_t)vp[2] << 8 | (uint32_t)vp[3];
+                }
+                const int loop_if_nz = (p[6] == 0x8Bu);
+                if (loop_if_nz ? (val != 0u) : (val == 0u)) {
+                    c->r[rn] = a;
+                    c->r[0] = val;
+                    if (val == 0u) c->sr |= 1u; else c->sr &= ~1u;
+                    c->cycles = until;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    /* Patterns 2..5: dt-based SGL / Thunder Force V spin-wait loops. */
+    if (p[3] != 0x10u || (p[2] != 0x44u && p[2] != 0x45u)) return 0;
+    uint16_t op0 = (uint16_t)(p[0] << 8 | p[1]);
+    uint16_t op2 = (uint16_t)(p[4] << 8 | p[5]);
+    uint16_t op3 = (uint16_t)(p[6] << 8 | p[7]);
+    if (op2 != 0x8FFDu) return 0;
+    /* TF5 Master VBlank/sync wait #1 (0x06026DF0):
+     *   mov r6,r4; dt r4; bf/s -3; add #1,r5; mov.l @(pc),r3; mov.b @r3,r0; extu.b r0,r0; cmp/eq #1,r0; bt -10 */
+    if (!c->is_slave && p[2] == 0x44u && op0 == 0x6463u && op3 == 0x7501u &&
+        p[8] == 0xD3u && p[10] == 0x60u && p[11] == 0x30u && p[12] == 0x60u && p[13] == 0x0Cu &&
+        p[14] == 0x88u && p[15] == 0x01u && p[16] == 0x89u && p[17] == 0xF6u &&
+        c->r[6] > 0u && c->r[6] <= 64u) {
+        const uint32_t lit = ((pc0 + 8u + 4u) & ~3u) + (uint32_t)p[9] * 4u;
+        const uint8_t *lp = &c->wram_hi[lit & 0xFFFFCu];
+        const uint32_t a = (uint32_t)lp[0] << 24 | (uint32_t)lp[1] << 16 |
+                           (uint32_t)lp[2] << 8 | (uint32_t)lp[3];
+        if ((a & 0x07F00000u) == 0x06000000u && c->wram_hi[a & 0xFFFFFu] == 1u) {
+            const int64_t per_iter = (int64_t)c->r[6] * 3 + 8;
+            const int64_t iters = (until - c->cycles) / per_iter + 1;
+            c->r[5] += (uint32_t)(iters * (int64_t)c->r[6]);
+            c->r[4] = 0;
+            c->r[3] = a;
+            c->r[0] = 1;
+            c->sr |= 1u;
+            c->cycles = until;
+            return 1;
+        }
+    }
+    /* TF5 Master VBlank/sync wait #2 (0x06026D6C):
+     *   mov r7,r5; dt r5; bf/s -3; add #1,r6; mov.l @(pc),r2; mov.b @r2,r3; extu.b r3,r3; cmp/hs r4,r3; bf -10 */
+    if (!c->is_slave && p[2] == 0x45u && op0 == 0x6573u && op3 == 0x7601u &&
+        p[8] == 0xD2u && p[10] == 0x63u && p[11] == 0x20u && p[12] == 0x63u && p[13] == 0x3Cu &&
+        p[14] == 0x33u && p[15] == 0x42u && p[16] == 0x8Bu && p[17] == 0xF6u &&
+        c->r[7] > 0u && c->r[7] <= 64u) {
+        const uint32_t lit = ((pc0 + 8u + 4u) & ~3u) + (uint32_t)p[9] * 4u;
+        const uint8_t *lp = &c->wram_hi[lit & 0xFFFFCu];
+        const uint32_t a = (uint32_t)lp[0] << 24 | (uint32_t)lp[1] << 16 |
+                           (uint32_t)lp[2] << 8 | (uint32_t)lp[3];
+        if ((a & 0x07F00000u) == 0x06000000u) {
+            const uint32_t v = c->wram_hi[a & 0xFFFFFu];
+            if (v < c->r[4]) {
+                const int64_t per_iter = (int64_t)c->r[7] * 3 + 8;
+                const int64_t iters = (until - c->cycles) / per_iter + 1;
+                c->r[6] += (uint32_t)(iters * (int64_t)c->r[7]);
+                c->r[5] = 0;
+                c->r[2] = a;
+                c->r[3] = v;
+                c->sr &= ~1u;
+                c->cycles = until;
+                return 1;
+            }
+        }
+    }
+    if (p[2] != 0x44u) return 0;
+    if (c->is_slave && op0 == 0x64B3u && op3 == 0x7501u &&
+        c->r[13] == 0xFFFFFE11u && (c->ftcsr & (uint8_t)c->r[10]) == 0 &&
+        p[8] == 0x63 && p[9] == 0xD0 && p[14] == 0x89 && p[15] == 0xF7 &&
+        c->r[11] > 0 && c->r[11] <= 64) {
+        int64_t per_iter = (int64_t)c->r[11] * 3 + 6;
+        int64_t iters = (until - c->cycles) / per_iter + 1;
+        c->r[5] += (uint32_t)(iters * (int64_t)c->r[11]);
+        c->cycles = until;
+        return 1;
+    }
+    if (!c->is_slave && op0 == 0x64D3u && op3 == 0x7601u &&
+        p[8] == 0xD3 && p[10] == 0x61 && p[11] == 0x30 && p[12] == 0x21 && p[13] == 0x18 &&
+        p[14] == 0x89 && p[15] == 0x08 &&
+        p[34] == 0xD3 && p[36] == 0x62 && p[37] == 0x30 && p[38] == 0x22 && p[39] == 0x28 &&
+        p[40] == 0x8B && p[41] == 0xEA &&
+        c->r[13] > 0 && c->r[13] <= 64) {
+        uint32_t lit1 = ((pc0 + 8u + 4u) & ~3u) + (uint32_t)p[9] * 4u;
+        uint32_t lit2 = ((pc0 + 34u + 4u) & ~3u) + (uint32_t)p[35] * 4u;
+        const uint8_t *lp1 = &c->wram_hi[lit1 & 0xFFFFCu];
+        const uint8_t *lp2 = &c->wram_hi[lit2 & 0xFFFFCu];
+        uint32_t a1 = (uint32_t)lp1[0] << 24 | (uint32_t)lp1[1] << 16 | lp1[2] << 8 | lp1[3];
+        uint32_t a2 = (uint32_t)lp2[0] << 24 | (uint32_t)lp2[1] << 16 | lp2[2] << 8 | lp2[3];
+        if ((a1 & 0x07F00000u) == 0x06000000u && (a2 & 0x07F00000u) == 0x06000000u &&
+            c->wram_hi[a1 & 0xFFFFFu] == 0 && c->wram_hi[a2 & 0xFFFFFu] != 0) {
+            int64_t per_iter = (int64_t)c->r[13] * 3 + 12;
+            int64_t iters = (until - c->cycles) / per_iter + 1;
+            c->r[6] += (uint32_t)(iters * (int64_t)c->r[13]);
+            c->cycles = until;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Returns: 0 = not matched / continue executing at pc, 1 = jumped to loop exit (continue loop),
+ * 2 = slice cycle budget exhausted (exit loop). */
+int sh2_check_zsort_fastpath(sh2_t *c, uint32_t pc, int64_t until)
+{
+    /* Fast-path SGL Z-sort empty bucket scan (0x060206A6). */
+    if (__builtin_expect(pc == 0x060206A6u && c->wram_hi && (c->r[14] & 0x07F00000u) == 0x06000000u, 0)) {
+        const uint8_t *code = &c->wram_hi[0x206A6u];
+        if (code[0] == 0x63 && code[1] == 0xE1 && code[2] == 0x23 && code[3] == 0x38 &&
+            code[4] == 0x89 && code[5] == 0x0D && code[0x2A] == 0x8F && code[0x2B] == 0xE9) {
+            uint32_t r11 = c->r[11], r10 = c->r[10], r12 = c->r[12], r13 = c->r[13], r14 = c->r[14];
+            int64_t cyc = c->cycles;
+            while (r11 < r10 && cyc < until && (r14 & 0x07F00000u) == 0x06000000u) {
+                const uint8_t *bp = &c->wram_hi[r14 & 0xFFFFEu];
+                if (bp[0] | bp[1]) break;
+                r11 += 1; r12 += 8; r13 += 2; r14 += 2;
+                cyc += 9;
+            }
+            c->r[11] = r11; c->r[12] = r12; c->r[13] = r13; c->r[14] = r14;
+            c->cycles = cyc;
+            if (r11 >= r10) {
+                c->r[3] = 0; c->sr |= 1u; c->pc = 0x060206D4u;
+                return 1;
+            }
+            if (cyc >= until) return 2;
+        }
+    }
+    /* Fast-path Slave Z-sort empty bucket scan (0x060286DE). */
+    if (__builtin_expect(pc == 0x060286DEu && c->wram_hi && (c->r[11] & 0x07F00000u) == 0x06000000u, 0)) {
+        const uint8_t *code = &c->wram_hi[0x286DEu];
+        if (code[0] == 0x65 && code[1] == 0xB2 && code[2] == 0x25 && code[3] == 0x58 &&
+            code[4] == 0x8D && code[5] == 0x09 && code[6] == 0x2B && code[7] == 0x72 &&
+            code[0x1A] == 0x3B && code[0x1B] == 0x90 && code[0x1C] == 0x8F && code[0x1D] == 0xF0) {
+            uint32_t r11 = c->r[11], r9 = c->r[9], r7 = c->r[7];
+            int64_t cyc = c->cycles;
+            int ran_any = 0;
+            while (cyc < until && (r11 & 0x07F00000u) == 0x06000000u) {
+                uint8_t *bp = &c->wram_hi[r11 & 0xFFFFCu];
+                if (bp[0] | bp[1] | bp[2] | bp[3]) break;
+                if (r7 != 0) {
+                    bp[0] = (uint8_t)(r7 >> 24); bp[1] = (uint8_t)(r7 >> 16);
+                    bp[2] = (uint8_t)(r7 >> 8);  bp[3] = (uint8_t)r7;
+                    c->wram_hi_gen[(r11 >> 12) & 0xFFu]++;
+                }
+                ran_any = 1;
+                if (r11 == r9) {
+                    c->r[11] = r11; c->r[5] = 0; c->sr |= 1u;
+                    c->cycles = cyc + 7;
+                    c->pc = 0x060286FEu;
+                    return 1;
+                }
+                r11 -= 4u;
+                cyc += 9;
+            }
+            if (ran_any == 1) {
+                c->r[11] = r11; c->r[5] = 0; c->sr &= ~1u;
+                c->cycles = cyc;
+                if (cyc >= until) return 2;
+            }
+        }
+    }
+    return 0;
+}
+
 void sh2_run(sh2_t *c, int64_t until)
 {
     sh2_slice_until = until;
@@ -293,6 +483,36 @@ void sh2_run(sh2_t *c, int64_t until)
         if (__builtin_expect((c->irl | c->dma_irq | (c->ftcsr & c->tier & 0x8Eu) | (c->tier & 0x0Cu)) == 0, 1)) {
             if (c->native_run(c, until)) return;
         }
+    }
+    /* Fast interpreter slice (used by CI/no-disc builds and --interpret): avoids per-instruction
+     * debug/hook checks and applies the same spin-wait and Z-sort fast paths as native AOT. */
+    if (__builtin_expect(!c->native_run && !c->native_hook && !c->trace && !c->interp_probe && !c->entry_map, 0)) {
+        uint32_t prev_pc = 0xFFFFFFFFu;
+        while (c->cycles < until) {
+            if (c->sleeping) {
+                if (!check_interrupts(c)) { c->cycles = until; return; }
+                prev_pc = 0xFFFFFFFFu;
+                continue;
+            }
+            if (__builtin_expect((c->irl | c->dma_irq | (c->ftcsr & c->tier & 0x8Eu) | (c->tier & 0x0Cu)) != 0, 0)) {
+                if (check_interrupts(c)) { prev_pc = 0xFFFFFFFFu; continue; }
+            }
+            const uint32_t pc = c->pc;
+            if (__builtin_expect(pc == 0x060206A6u || pc == 0x060286DEu, 0)) {
+                const int zr = sh2_check_zsort_fastpath(c, pc, until);
+                if (zr == 1) { prev_pc = 0xFFFFFFFFu; continue; }
+                if (zr == 2) return;
+            }
+            if (__builtin_expect(pc <= prev_pc, 0)) {
+                if (sh2_check_idle(c, pc, until)) return;
+            }
+            prev_pc = pc;
+            c->last_pc = pc;
+            c->interp_insns++;
+            const uint16_t op = fetch(c, pc);
+            exec(c, op, pc, 0);
+        }
+        return;
     }
     while (c->cycles < until) {
         if (c->sleeping) {

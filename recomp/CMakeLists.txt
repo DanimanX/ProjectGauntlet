@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ProjectGauntletRecomp VERSION 0.0.7 LANGUAGES C CXX)
+project(ProjectGauntletRecomp VERSION 0.0.8 LANGUAGES C CXX)
 
 # Native PC recompilation of Thunder Force V (Sega Saturn, Japan T-1811G), built on the
 # ProjectGauntlet decompilation in ../src.
@@ -23,6 +23,27 @@ if(FH_SDL2)
   else()
     find_package(SDL2 REQUIRED)
     set(FH_SDL_TARGET SDL2::SDL2)
+  endif()
+elseif(ANDROID)
+  set(FH_SDL3_SRC "" CACHE PATH "Path to unpacked SDL3 source tree for Android builds")
+  if(FH_SDL3_SRC AND EXISTS "${FH_SDL3_SRC}/CMakeLists.txt")
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${FH_SDL3_SRC}" "${CMAKE_BINARY_DIR}/sdl3" EXCLUDE_FROM_ALL)
+    set(FH_SDL_TARGET SDL3::SDL3-shared)
+  else()
+    include(FetchContent)
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(SDL3 URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.0/SDL3-3.4.0.tar.gz)
+    FetchContent_MakeAvailable(SDL3)
+    set(FH_SDL_TARGET SDL3::SDL3-shared)
   endif()
 else()
   option(FH_FETCH_SDL "Download and build SDL3 if no system SDL3 is found" ON)
@@ -79,6 +100,10 @@ find_package(Threads REQUIRED)
 target_include_directories(fhmachine PUBLIC src/machine)
 target_link_libraries(fhmachine PUBLIC fhdisc musashi Threads::Threads)
 target_compile_options(fhmachine PRIVATE -Wall -Wextra)
+if(ANDROID)
+  target_compile_options(fhmachine PRIVATE -O3 -fomit-frame-pointer)
+  target_compile_options(musashi PRIVATE -O3 -fomit-frame-pointer)
+endif()
 
 # Native code (phase 3): the boot program recompiled to C at build time from YOUR disc.
 # Nothing derived from the game is committed; without FH_DISC everything is interpreted.
@@ -128,7 +153,7 @@ else()
 endif()
 target_link_libraries(fhnative PUBLIC fhmachine)
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT ANDROID)
   add_executable(fhrun tools/fhrun.c)
   target_link_libraries(fhrun PRIVATE fhnative)
 endif()
@@ -136,7 +161,7 @@ endif()
 # GPU renderer (phase 6): VDP1 and VDP2 at N x on SDL_GPU compute shaders. The shaders are
 # GLSL compiled to SPIR-V with glslc at build time and embedded in the executable.
 set(FH_GPU OFF)
-if(NOT FH_SDL2)
+if(NOT FH_SDL2 AND NOT ANDROID)
   find_program(GLSLC glslc)
   find_program(GLSLANG glslangValidator)
   find_program(SPIRV_CROSS spirv-cross)
@@ -192,14 +217,22 @@ add_library(fhimage STATIC src/host/image.c)
 target_include_directories(fhimage PUBLIC src/host third_party/stb)
 target_compile_options(fhimage PRIVATE -w)
 
-add_executable(projectgauntlet
+set(PROJECTGAUNTLET_HOST_SOURCES
   src/host/main.cpp
   src/host/bezel.cpp
   src/host/menu.cpp
   src/host/audio_remaster.cpp
   src/host/cdda_player.cpp
   src/host/subtitles.cpp
-  src/host/tex_pack.cpp)
+  src/host/tex_pack.cpp
+  src/host/touch_pad.cpp)
+if(ANDROID)
+  add_library(projectgauntlet SHARED ${PROJECTGAUNTLET_HOST_SOURCES})
+  set_target_properties(projectgauntlet PROPERTIES OUTPUT_NAME "main")
+  target_link_libraries(projectgauntlet PRIVATE log android)
+else()
+  add_executable(projectgauntlet ${PROJECTGAUNTLET_HOST_SOURCES})
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND FH_SWITCH_VULKAN)
   if(NOT FH_TURBO_VULKAN_DIR OR NOT EXISTS "${FH_TURBO_VULKAN_DIR}/lib/libvulkan.a")
     message(FATAL_ERROR "FH_SWITCH_VULKAN=ON requires FH_TURBO_VULKAN_DIR containing lib/libvulkan.a")
@@ -227,17 +260,19 @@ target_compile_definitions(projectgauntlet PRIVATE FH_VERSION="${PROJECT_VERSION
                                                    FH_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 
 # Optional FLAC / Ogg Vorbis decoders for CD-DA replacement tracks (WAV is always built-in).
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-  pkg_check_modules(FH_FLAC QUIET IMPORTED_TARGET flac)
-  if(FH_FLAC_FOUND)
-    target_link_libraries(projectgauntlet PRIVATE PkgConfig::FH_FLAC)
-    target_compile_definitions(projectgauntlet PRIVATE FH_HAVE_FLAC=1)
-  endif()
-  pkg_check_modules(FH_VORBISFILE QUIET IMPORTED_TARGET vorbisfile)
-  if(FH_VORBISFILE_FOUND)
-    target_link_libraries(projectgauntlet PRIVATE PkgConfig::FH_VORBISFILE)
-    target_compile_definitions(projectgauntlet PRIVATE FH_HAVE_VORBIS=1)
+if(NOT ANDROID)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(FH_FLAC QUIET IMPORTED_TARGET flac)
+    if(FH_FLAC_FOUND)
+      target_link_libraries(projectgauntlet PRIVATE PkgConfig::FH_FLAC)
+      target_compile_definitions(projectgauntlet PRIVATE FH_HAVE_FLAC=1)
+    endif()
+    pkg_check_modules(FH_VORBISFILE QUIET IMPORTED_TARGET vorbisfile)
+    if(FH_VORBISFILE_FOUND)
+      target_link_libraries(projectgauntlet PRIVATE PkgConfig::FH_VORBISFILE)
+      target_compile_definitions(projectgauntlet PRIVATE FH_HAVE_VORBIS=1)
+    endif()
   endif()
 endif()
 if(FH_GPU)
@@ -262,11 +297,13 @@ if(MINGW)
   target_link_options(projectgauntlet PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 
-# Ship the bezel next to the executable.
-add_custom_command(TARGET projectgauntlet POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/bezel $<TARGET_FILE_DIR:projectgauntlet>/assets/bezel)
+# Ship the bezel next to the executable (on Android it lives in APK assets/bezel/).
+if(NOT ANDROID)
+  add_custom_command(TARGET projectgauntlet POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/bezel $<TARGET_FILE_DIR:projectgauntlet>/assets/bezel)
+endif()
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT ANDROID)
   add_executable(disc_info tests/disc_info.c)
   target_link_libraries(disc_info PRIVATE fhdisc)
 

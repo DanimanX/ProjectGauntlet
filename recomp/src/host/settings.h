@@ -15,6 +15,25 @@ struct Settings {
     int aspect = 0;                // 0 = 4:3 (with 16:9 bezel), 1 = integer, 2 = full screen (fill), 3 = 16:9 widescreen
     bool linear = false;
     bool show_fps = false;
+#ifdef __ANDROID__
+    bool fullscreen = true;
+    int volume = 100;              // 0..100
+    int boost_db = 12;             // 0..24 dB before the soft limiter
+    bool audio_remaster = false;   // Original SCSP mix or Remaster DSP
+    bool cdda_replace = true;      // use music/trackNN.flac|ogg|wav when present instead of the disc's CD-DA
+    int audio_lang = 0;            // 0 = Japanese (default), 1 = English
+    int text_lang = 0;             // 0 = English (default), 1 = Japanese
+    bool subtitles = true;         // show subtitles (English by default) during voiced FMVs / cutscenes
+    bool hd_textures = false;      // live xBR on VDP1 sprites / VDP2 tiles + textures/ PNG packs
+    bool fmv_upscale = true;       // smooth upscale + deblock of Cinepak movies
+    bool fast_cd = true;           // serve CD reads instantly (off = original seek/read timing)
+    bool bezel = false;            // 16:9 illustrated RVR-01 Gauntlet cockpit bezel (toggleable in BEZEL tab)
+    bool bezel_anim = true;        // shield core, weapon LEDs, reactor, plasma particles
+    bool bezel_hud = true;         // live RAM telemetry panels (weapons, CRAW, speed, Over Weapon)
+    int scanlines = 0;             // 0 = Off, 1 = Subtle, 2 = Strong
+    bool touch_controls = true;    // Sega Saturn virtual touch controller overlay (toggleable in INPUT tab)
+    int touch_opacity = 65;        // 25..100 % opacity for touch controller overlay
+#else
     bool fullscreen = false;
     int volume = 100;              // 0..100
     int boost_db = 12;             // 0..24 dB before the soft limiter
@@ -30,6 +49,9 @@ struct Settings {
     bool bezel_anim = true;        // shield core, weapon LEDs, reactor, plasma particles
     bool bezel_hud = true;         // live RAM telemetry panels (weapons, CRAW, speed, Over Weapon)
     int scanlines = 0;             // 0 = Off, 1 = Subtle, 2 = Strong
+    bool touch_controls = false;   // Sega Saturn virtual touch controller overlay (toggleable in INPUT tab)
+    int touch_opacity = 65;        // 25..100 % opacity for touch controller overlay
+#endif
     std::string renderer = "auto"; // auto | gpu (GPU video, Vulkan) | vulkan | direct3d12 | metal | opengl | opengles2 | software
     std::string key[SB_COUNT];     // keyboard key per Saturn button (SDL scancode name, "" = none)
     int pad[SB_COUNT];             // gamepad input per Saturn button (input_map.h)
@@ -84,6 +106,8 @@ struct Settings {
             else if (k == "bezel_anim") bezel_anim = iv != 0;
             else if (k == "bezel_hud") bezel_hud = iv != 0;
             else if (k == "scanlines") scanlines = iv;
+            else if (k == "touch_controls") touch_controls = iv != 0;
+            else if (k == "touch_opacity") touch_opacity = iv;
             else if (k == "renderer") renderer = v;
             else if (k.rfind("key_", 0) == 0 || k.rfind("pad_", 0) == 0) {
                 for (int b = 0; b < SB_COUNT; b++) {
@@ -101,6 +125,7 @@ struct Settings {
         audio_lang = clampi(audio_lang, 0, 1, 0);
         text_lang = clampi(text_lang, 0, 1, 0);
         scanlines = clampi(scanlines, 0, 2, 0);
+        touch_opacity = clampi(touch_opacity, 25, 100, 65);
     }
 
     void save(const char* path) const {
@@ -112,12 +137,12 @@ struct Settings {
             "volume=%d\nboost_db=%d\naudio_remaster=%d\ncdda_replace=%d\n"
             "audio_lang=%d\ntext_lang=%d\nsubtitles=%d\n"
             "hd_textures=%d\nfmv_upscale=%d\nfast_cd=%d\n"
-            "bezel=%d\nbezel_anim=%d\nbezel_hud=%d\nscanlines=%d\nrenderer=%s\n",
+            "bezel=%d\nbezel_anim=%d\nbezel_hud=%d\nscanlines=%d\ntouch_controls=%d\ntouch_opacity=%d\nrenderer=%s\n",
             disc.c_str(), alt_disc.c_str(), bios.c_str(), window_scale, render_scale, aspect, linear, show_fps, fullscreen,
             volume, boost_db, audio_remaster, cdda_replace,
             audio_lang, text_lang, subtitles,
             hd_textures, fmv_upscale, fast_cd,
-            bezel, bezel_anim, bezel_hud, scanlines, renderer.c_str());
+            bezel, bezel_anim, bezel_hud, scanlines, touch_controls, touch_opacity, renderer.c_str());
         std::fprintf(f, "# controls: key_<button>=SDL key name (empty = none), pad_<button>=south east west north\n"
                         "# back guide start lstick rstick l1 r1 l2 r2 up down left right none\n");
         for (int b = 0; b < SB_COUNT; b++) std::fprintf(f, "key_%s=%s\n", kSatButtons[b].name, key[b].c_str());

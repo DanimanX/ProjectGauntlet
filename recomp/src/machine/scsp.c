@@ -231,7 +231,9 @@ static void eg_step(saturn_t *s, int n)
     case EG_DECAY2: r = (r4 >> 11) & 0x1F; break;
     default: r = r5 & 0x1F; break;
     }
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__ANDROID__)
+    p->slot[n].eg_frac += s->msh2.native_run ? eg_inc(eg_rate(r, pitch, krs)) : (eg_inc(eg_rate(r, pitch, krs)) << 1);
+#elif defined(__aarch64__) || defined(__arm__)
     p->slot[n].eg_frac += eg_inc(eg_rate(r, pitch, krs)) << 1;
 #else
     p->slot[n].eg_frac += eg_inc(eg_rate(r, pitch, krs));
@@ -291,7 +293,9 @@ static int32_t slot_sample(saturn_t *s, int n)
     int oct = oct_of(pitch);
     uint32_t step = (uint32_t)(1024 + (pitch & 0x3FF)) << 6;
     step = oct >= 0 ? step << oct : step >> -oct;
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__ANDROID__)
+    if (!s->msh2.native_run) step <<= 1;
+#elif defined(__aarch64__) || defined(__arm__)
     step <<= 1;
 #endif
     if (p->slot[n].dir > 0) {
@@ -583,7 +587,21 @@ void scsp_run_line(saturn_t *s)
             }
         }
         if (p->scieb & 0x400) { p->scipd |= 0x400; update_68k_irq(s); }
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__ANDROID__)
+        /* Native AOT keeps full 44.1 kHz SCSP mixing; pure-interpreter CI builds (no FH_DISC)
+         * use half-rate mixing (exact 44.1 kHz pitch/CD-DA cadence, half the SCSP CPU cost). */
+        if (s->msh2.native_run || (p->out_count & 1) == 0 || p->out_count == 0) {
+            generate_sample(s);
+        } else {
+            cdb_t *c = &s->cdb;
+            if (c->cdda_rd != c->cdda_wr) c->cdda_rd++;
+            if (p->out_count < 8192) {
+                p->out[p->out_count * 2] = p->out[(p->out_count - 1) * 2];
+                p->out[p->out_count * 2 + 1] = p->out[(p->out_count - 1) * 2 + 1];
+                p->out_count++;
+            }
+        }
+#elif defined(__aarch64__) || defined(__arm__)
         /* Half-rate mix (22.05 kHz -> 2x stereo hold to 44.1 kHz) on ARM handhelds:
          * exact 44.1 kHz pitch/timers/CD-DA cadence, half the SCSP slot+DSP CPU cost. */
         if ((p->out_count & 1) == 0 || p->out_count == 0) {
@@ -602,7 +620,9 @@ void scsp_run_line(saturn_t *s)
 #endif
     }
     if (p->m68k_on && samples > 0) {
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__ANDROID__)
+        p->m68k_cycles += (s->msh2.native_run ? 256 : 128) * samples;
+#elif defined(__aarch64__) || defined(__arm__)
         p->m68k_cycles += 128 * samples;
 #else
         p->m68k_cycles += 256 * samples;

@@ -31,10 +31,14 @@ extern "C" {
 #include "menu.h"
 #include "settings.h"
 #include "telemetry.h"
+#include "touch_pad.h"
 #include "audio_remaster.h"
 #include "cdda_player.h"
 #include "subtitles.h"
 #include "tex_pack.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #ifdef __SWITCH__
 #include <switch.h>
 #ifdef FH_SWITCH_VULKAN
@@ -119,8 +123,46 @@ static std::string find_alt_disc(const Settings& st, const std::string& primary_
 // line are made absolute first. Development builds stay in the working folder.
 static std::string g_data_dir;
 static std::vector<std::string> g_abs_args;
+#ifdef __ANDROID__
+static void android_extract_asset(const char* asset_rel, const fs::path& dst) {
+    std::error_code ec;
+    if (fs::exists(dst, ec) && fs::file_size(dst, ec) > 0) return;
+    SDL_IOStream* io = SDL_IOFromFile(asset_rel, "rb");
+    if (!io) return;
+    Sint64 sz = SDL_GetIOSize(io);
+    if (sz > 0 && sz < 16 * 1024 * 1024) {
+        std::vector<uint8_t> buf((size_t)sz);
+        if (SDL_ReadIO(io, buf.data(), (size_t)sz) == (size_t)sz) {
+            fs::create_directories(dst.parent_path(), ec);
+            if (FILE* f = std::fopen(dst.string().c_str(), "wb")) {
+                std::fwrite(buf.data(), 1, buf.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
+    SDL_CloseIO(io);
+}
+#endif
+
 static void enter_data_dir(int& argc, char**& argv) {
-#ifdef __SWITCH__
+#ifdef __ANDROID__
+    std::error_code ec;
+    const char* ext = SDL_GetAndroidExternalStoragePath();
+    const char* intr = SDL_GetAndroidInternalStoragePath();
+    const char* root = (ext && ext[0]) ? ext : (intr && intr[0] ? intr : nullptr);
+    if (root) {
+        fs::path dir(root);
+        fs::create_directories(dir / "disc", ec);
+        fs::create_directories(dir / "bios", ec);
+        fs::create_directories(dir / "states", ec);
+        fs::create_directories(dir / "assets/bezel", ec);
+        android_extract_asset("bezel/gauntlet_16x9.ini", dir / "assets/bezel/gauntlet_16x9.ini");
+        android_extract_asset("bezel/gauntlet_16x9.jpg", dir / "assets/bezel/gauntlet_16x9.jpg");
+        fs::current_path(dir, ec);
+        if (!ec) g_data_dir = dir.string();
+    }
+    (void)argc; (void)argv;
+#elif defined(__SWITCH__)
     std::error_code ec;
     fs::path dir = "sdmc:/switch/ProjectGauntlet";
     if (argc > 0 && argv && argv[0] && std::strncmp(argv[0], "sdmc:/", 6) == 0) {
@@ -167,8 +209,34 @@ static void enter_data_dir(int& argc, char**& argv) {
 #endif
 }
 
-// No disc found: say where it goes and, with SDL3, offer a file picker. Returns the chosen path.
+// No disc found: say where it goes and, with SDL3 / Android, offer a picker. Returns the chosen path.
 static std::string ask_for_disc() {
+#ifdef __ANDROID__
+    if (JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) {
+        jobject act = static_cast<jobject>(SDL_GetAndroidActivity());
+        if (act) {
+            jclass cls = env->GetObjectClass(act);
+            jmethodID mid = cls ? env->GetMethodID(cls, "pickAndCopyDiscFolder", "()Ljava/lang/String;") : nullptr;
+            std::string chosen;
+            if (mid) {
+                jstring jpath = static_cast<jstring>(env->CallObjectMethod(act, mid));
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                } else if (jpath) {
+                    if (const char* utf = env->GetStringUTFChars(jpath, nullptr)) {
+                        chosen = utf;
+                        env->ReleaseStringUTFChars(jpath, utf);
+                    }
+                    env->DeleteLocalRef(jpath);
+                }
+            }
+            if (cls) env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(act);
+            return chosen;
+        }
+    }
+    return "";
+#else
     const std::string where = g_data_dir.empty() ? std::string("disc/ next to the executable")
                                                  : (fs::path(g_data_dir) / "disc").string();
     const std::string text =
@@ -206,6 +274,7 @@ static std::string ask_for_disc() {
 #else
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "ProjectGauntlet: disc not found", text.c_str(), nullptr);
     return "";
+#endif
 #endif
 }
 
@@ -470,7 +539,13 @@ static SDL_Renderer* create_renderer(SDL_Window* win, const std::string& pref, v
 #endif
         if (SDL_GPUDevice* dev = SDL_CreateGPUDevice(fmts, false, nullptr)) {
             ren = SDL_CreateGPURenderer(dev, win);
-            if (ren) { *gpu_dev = (void*)dev; return ren; }
+            if (ren) {
+                /* Cap swapchain frames-in-flight to 1 (default 2) to eliminate 1-2 frames
+                 * (16-33 ms) of GPU presentation queue latency. */
+                SDL_SetGPUAllowedFramesInFlight(dev, 1);
+                *gpu_dev = (void*)dev;
+                return ren;
+            }
             std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
             SDL_DestroyGPUDevice(dev);
         } else {
@@ -499,12 +574,13 @@ static int bezel_preview(int argc, char** argv, const char* out_bmp) {
     st.bezel = true;
     st.aspect = 0;
     GameTelemetry tel;
-    bool with_menu = false;
+    bool with_menu = false, with_touch = false;
     int menu_tab = 2, menu_sel = 0;
     float t = 1.0f;
     int ow = 1920, oh = 1080;
     for (int j = 1; j < argc; j++) {
         if (!std::strcmp(argv[j], "--with-menu")) with_menu = true;
+        else if (!std::strcmp(argv[j], "--touch")) with_touch = true;
         else if (!std::strcmp(argv[j], "--menu-tab") && j + 1 < argc) menu_tab = std::atoi(argv[++j]);
         else if (!std::strcmp(argv[j], "--menu-sel") && j + 1 < argc) menu_sel = std::atoi(argv[++j]);
         else if (!std::strcmp(argv[j], "--no-bezel")) st.bezel = false;
@@ -528,9 +604,12 @@ static int bezel_preview(int argc, char** argv, const char* out_bmp) {
     Frame fr;
     if (!fr.bezel.load(asset_dirs(argv[0]), "gauntlet_16x9")) std::fprintf(stderr, "bezel artwork not found\n");
     fr.draw(r, ow, oh, st, tel, t);
+    TouchPad tp;
+    if (with_touch) { tp.render(r, ow, oh, true, st.touch_opacity); }
     if (with_menu) { MenuUI m; m.tab = menu_tab; m.sel = menu_sel; m.render(r, ow, oh, st, FH_VERSION); }
     int rc = 1;
     if (SDL_Surface* sf = SDL_RenderReadPixels(r, nullptr)) { rc = SDL_SaveBMP(sf, out_bmp) ? 0 : 1; SDL_DestroySurface(sf); }
+    tp.release();
     fr.release();
     SDL_DestroyRenderer(r);
     SDL_DestroyWindow(w);
@@ -605,6 +684,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--bios") && i + 1 < argc) st.bios = argv[++i];
         else if (!std::strcmp(argv[i], "--hle-bios")) st.bios = "hle";
         else if (!std::strcmp(argv[i], "--software-video")) st.renderer = "software";
+        else if (!std::strcmp(argv[i], "--touch")) st.touch_controls = true;
+        else if (!std::strcmp(argv[i], "--no-touch")) st.touch_controls = false;
         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) st.render_scale = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (!std::strcmp(argv[i], "--benchmark")) benchmark = true;   // no vsync, no pacing; report frame times
         else if (!std::strcmp(argv[i], "--av-stats")) av_stats = true;     // report pacing and audio queue at exit
@@ -685,6 +766,10 @@ int main(int argc, char** argv) {
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
     }
 #endif
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
     const int init_h = 240 * st.window_scale;
     const int init_w = (st.bezel || st.aspect == 2 || st.aspect == 3) ? init_h * 16 / 9 : init_h * 4 / 3;
@@ -712,9 +797,9 @@ int main(int argc, char** argv) {
     ren = create_renderer(win, st.renderer, &gpu_dev);
     if (!ren) { std::fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
 #endif
-    /* Software video on handhelds (RG_SDL2) paces via frames_due(); disabling VSync avoids
-     * snapping 45-55 fps down to 30/20 fps on 60 Hz panels. */
-#ifdef RG_SDL2
+    /* Software video on handhelds (RG_SDL2) and Android paces via frames_due(); disabling VSync
+     * avoids snapping 45-58 fps down to 30 fps (Android SurfaceFlinger still prevents tearing). */
+#if defined(RG_SDL2) || defined(__ANDROID__)
     if (win) SDL_SetRenderVSync(ren, 0);
 #else
     SDL_SetRenderVSync(ren, benchmark ? 0 : 1);
@@ -752,10 +837,17 @@ int main(int argc, char** argv) {
     int av_qmin = 1 << 30, av_qmax = 0;
     double av_rmin = 10.0, av_rmax = 0.0;
     constexpr int kBytesPerSec = 44100 * 4;
-    constexpr int kAudioCenter = kBytesPerSec * 85 / 1000;                 // 85 ms dynamic rate target
+#if defined(RG_SDL2) || defined(__ANDROID__)
+    constexpr int kAudioCenter = kBytesPerSec * 85 / 1000;                 // 85 ms handheld/mobile cushion
     constexpr int kAudioTarget = kBytesPerSec * 105 / 1000;                // 105 ms pacing ceiling
     constexpr int kAudioUrgent = kBytesPerSec * 18 / 1000;                 // 18 ms catch-up threshold
     constexpr int kAudioDropMax = kBytesPerSec * 220 / 1000;               // 220 ms hard latency cap
+#else
+    constexpr int kAudioCenter = kBytesPerSec * 48 / 1000;                 // 48 ms low-latency desktop target
+    constexpr int kAudioTarget = kBytesPerSec * 60 / 1000;                 // 60 ms pacing ceiling
+    constexpr int kAudioUrgent = kBytesPerSec * 22 / 1000;                 // 22 ms catch-up threshold
+    constexpr int kAudioDropMax = kBytesPerSec * 140 / 1000;               // 140 ms hard latency cap
+#endif
     double audio_q_ema = (double)kAudioCenter;
     double audio_ratio = 1.0;
     double audio_rate_int = 0.0;
@@ -791,8 +883,13 @@ int main(int argc, char** argv) {
         // - Below 58 ms (sustained FPS dip 45-58 FPS), smoothly slow down (down to 0.72x) to prevent underruns.
         // - Above 122 ms, gently speed up (up to 1.05x) to keep audio latency tight.
         if (!benchmark) {
+#if defined(RG_SDL2) || defined(__ANDROID__)
             constexpr double kAudioLow  = (double)(kBytesPerSec * 58 / 1000);
             constexpr double kAudioHigh = (double)(kBytesPerSec * 122 / 1000);
+#else
+            constexpr double kAudioLow  = (double)(kBytesPerSec * 32 / 1000);
+            constexpr double kAudioHigh = (double)(kBytesPerSec * 74 / 1000);
+#endif
             const double q_eff = (double)(q + n * 4);
             const double alpha = (q_eff < audio_q_ema) ? 0.22 : 0.14;
             audio_q_ema += alpha * (q_eff - audio_q_ema);
@@ -850,7 +947,11 @@ int main(int argc, char** argv) {
     // are heavy so minor dips stay smooth while adaptive resampling prevents underruns.
     auto prefill_audio = [&]() {
         if (!audio) return;
-        static const int16_t silence[735 * 2 * 5] = {};                    // ~83 ms silence cushion
+#if defined(RG_SDL2) || defined(__ANDROID__)
+        static const int16_t silence[735 * 2 * 5] = {};                    // ~83 ms handheld/mobile cushion
+#else
+        static const int16_t silence[735 * 2 * 3] = {};                    // ~50 ms low-latency desktop cushion
+#endif
         SDL_SetAudioStreamFrequencyRatio(audio, 1.0f);
         SDL_PutAudioStreamData(audio, silence, sizeof silence);
         audio_q_ema = (double)kAudioCenter;
@@ -867,7 +968,7 @@ int main(int argc, char** argv) {
         if (benchmark) return 1;
         if (audio) {
             const int q = SDL_GetAudioStreamQueued(audio);
-#ifdef RG_SDL2
+#if defined(RG_SDL2) || defined(__ANDROID__)
             if (q < kAudioUrgent && emu_ms_ema < 13.5) return 2;
             return q < kAudioTarget ? 1 : 0;
 #else
@@ -886,6 +987,8 @@ int main(int argc, char** argv) {
     GameTelemetry tel;                         // party HP/MP from work RAM, for the bezel
     TelemetryReader treader;
     MenuUI menu_ui;
+    TouchPad touch_pad;
+    int cur_ow = init_w, cur_oh = init_h;
     bool menu = false, running = true;
     std::vector<SDL_Gamepad*> pads;
     const Uint64 t_start = SDL_GetTicksNS();
@@ -913,6 +1016,7 @@ int main(int argc, char** argv) {
     auto load_state = [&]() {
         char serr[200];
         if (saturn_load_state(sat, state_path().c_str(), serr, sizeof serr)) { notify("Slot " + std::to_string(slot) + ": " + serr); return; }
+        sync_machine_settings();
 #ifdef FH_HAVE_GPU
         if (gh.on()) { vlog_attach(sat, gh.log); vlog_resync_all(sat); }   // GPU framebuffers: all words again
 #endif
@@ -978,6 +1082,11 @@ int main(int argc, char** argv) {
     long rec_n = 0;                            // --record-fps: pictures written so far
 
     bool menu_was = false;
+#if !defined(RG_SDL2) && !defined(__ANDROID__)
+    Uint64 last_pres_end = 0;
+    double period_ms_ema = 16.67;
+    double work_ms_ema = 2.5;
+#endif
 #ifdef RG_SDL2
     // Dedicated emulation thread on SDL2 handhelds: overlaps saturn_run_frame()
     // with SDL_UpdateTexture + fr.draw + SDL_RenderPresent (~4.6 ms) on the main thread.
@@ -1025,6 +1134,17 @@ int main(int argc, char** argv) {
     while (running) {
 #ifdef __SWITCH__
         if (!appletMainLoop()) { running = false; break; }
+#endif
+#if !defined(RG_SDL2) && !defined(__ANDROID__)
+        /* Adaptive Just-In-Time frame delay on 60 Hz desktop displays: wait after VBlank
+         * before polling input and running the fast (~2 ms) frame so keyboard/gamepad state
+         * is sampled ~8-10 ms closer to the next scanout without risking a missed VBlank. */
+        if (!benchmark && !rec_dir && !menu && !shot && !events_path && last_pres_end > 0 &&
+            period_ms_ema >= 14.5 && period_ms_ema <= 18.5 && work_ms_ema < 10.5) {
+            const double delay_ms = std::clamp(period_ms_ema - work_ms_ema - 5.0, 0.0, 10.0);
+            if (delay_ms >= 1.0) SDL_DelayPrecise((Uint64)(delay_ms * 1e6));
+        }
+        const Uint64 t_work0 = SDL_GetTicksNS();
 #endif
         if (events_hz > 0) {
             // event times in ticks of 1/HZ s of wall-clock time, whatever the display's refresh rate
@@ -1079,7 +1199,12 @@ int main(int argc, char** argv) {
                 }
             } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                 const SDL_Keycode k = RG_EV_KEY(e);
-                if (k == SDLK_ESCAPE || k == SDLK_TAB) {
+#ifndef RG_SDL2
+                const bool is_back = (k == SDLK_AC_BACK);
+#else
+                const bool is_back = false;
+#endif
+                if (k == SDLK_ESCAPE || k == SDLK_TAB || is_back) {
 #ifdef RG_SDL2
                     emu_wait();
 #endif
@@ -1101,12 +1226,33 @@ int main(int argc, char** argv) {
                 else if (k == SDLK_F11) { st.fullscreen = !st.fullscreen; SDL_SetWindowFullscreen(win, st.fullscreen); }
                 else if (menu) apply(menu_ui.handle_key(k, st));
             }
+#ifdef RG_SDL2
+            else if (e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION || e.type == SDL_FINGERUP) {
+                if (menu && e.type == SDL_FINGERDOWN) {
+                    apply(menu_ui.handle_tap(e.tfinger.x, e.tfinger.y, cur_ow, cur_oh, st));
+                } else if (!menu) {
+                    const TouchPadEvents tev = touch_pad.handle_event(e, cur_ow, cur_oh, st.touch_controls, menu);
+                    if (tev.open_menu) { emu_wait(); menu = true; menu_ui.open(); }
+                }
+            }
+#else
+            else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+                     e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+                if (menu && e.type == SDL_EVENT_FINGER_DOWN) {
+                    apply(menu_ui.handle_tap(e.tfinger.x, e.tfinger.y, cur_ow, cur_oh, st));
+                } else if (!menu) {
+                    const TouchPadEvents tev = touch_pad.handle_event(e, cur_ow, cur_oh, st.touch_controls, menu);
+                    if (tev.open_menu) { menu = true; menu_ui.open(); }
+                }
+            }
+#endif
         }
 
         if (menu != menu_was) {
 #ifdef RG_SDL2
             emu_wait();
 #endif
+            touch_pad.clear();
             if (audio) {
                 rg_audio_pause(audio, menu);
                 if (!menu) audio_fade_in = true;
@@ -1127,7 +1273,8 @@ int main(int argc, char** argv) {
             continue;
         }
         for (int k = 0; k < due && running; k++) {
-            const uint16_t padw = read_pad_port(pads, st, 0);
+            const uint16_t tmask = touch_pad.active_mask(cur_ow, cur_oh, st.touch_controls && !menu);
+            const uint16_t padw = (uint16_t)(read_pad_port(pads, st, 0) & (uint16_t)~tmask);
             const bool hp1 = pads.size() >= 2;
             const uint16_t pad1 = hp1 ? read_pad_port(pads, st, 1) : 0xFFFF;
             if (k == 0) {
@@ -1189,18 +1336,30 @@ int main(int argc, char** argv) {
         }
         // Kick next frame asynchronously before fr.draw + SDL_RenderPresent!
         if (running && !menu && (max_frames < 0 || emu_frames + 1 <= max_frames)) {
-            const uint16_t np0 = read_pad_port(pads, st, 0);
+            const uint16_t ntmask = touch_pad.active_mask(cur_ow, cur_oh, st.touch_controls && !menu);
+            const uint16_t np0 = (uint16_t)(read_pad_port(pads, st, 0) & (uint16_t)~ntmask);
             const bool nhp1 = pads.size() >= 2;
             const uint16_t np1 = nhp1 ? read_pad_port(pads, st, 1) : 0xFFFF;
             emu_kick(np0, nhp1, np1);
         }
 #else
+#ifdef __ANDROID__
+        if (due == 0 && !menu && !benchmark && !rec_dir) {
+            SDL_Delay(1);
+            continue;
+        }
+#endif
         for (int k = 0; k < due && running; k++) {
-            const uint16_t padw = read_pad_port(pads, st, 0);
+            const uint16_t tmask = touch_pad.active_mask(cur_ow, cur_oh, st.touch_controls && !menu);
+            const uint16_t padw = (uint16_t)(read_pad_port(pads, st, 0) & (uint16_t)~tmask);
             saturn_set_pad(sat, 0, padw);
             if (pads.size() >= 2) saturn_set_pad(sat, 1, read_pad_port(pads, st, 1));
             if (pad_log) std::fprintf(pad_log, "%lld %04x\n", (long long)sat->frame_count, padw);
+#ifdef FH_HAVE_GPU
+            sat->skip_video = (k < due - 1) ? 1 : (gh.on() ? 2 : 0);
+#else
             sat->skip_video = (k < due - 1);
+#endif
             const Uint64 te0 = SDL_GetTicksNS();
             saturn_run_frame(sat);
             t_emu_ns += SDL_GetTicksNS() - te0;
@@ -1257,6 +1416,7 @@ int main(int argc, char** argv) {
         } else {
 #endif
         SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+        cur_ow = ow; cur_oh = oh;
         const float t = (float)((double)(SDL_GetTicksNS() - t_start) / 1e9);
         SDL_Texture* gpu_pic = nullptr;
 #ifdef FH_HAVE_GPU
@@ -1267,6 +1427,7 @@ int main(int argc, char** argv) {
 #endif
         const Uint64 td0 = SDL_GetTicksNS();
         fr.draw(ren, ow, oh, st, tel, t, gpu_pic, gpu_pic && st.scanlines > 0, &subs);
+        touch_pad.render(ren, ow, oh, st.touch_controls && !menu, st.touch_opacity);
         t_draw_ns = SDL_GetTicksNS() - td0;
         if (menu) menu_ui.render(ren, ow, oh, st, FH_VERSION);
         if (!osd.empty() && SDL_GetTicksNS() < osd_until) {
@@ -1333,7 +1494,19 @@ int main(int argc, char** argv) {
 #else
         SDL_RenderPresent(ren);
 #endif
-        t_pres_ns = SDL_GetTicksNS() - tp0;
+        const Uint64 tp1 = SDL_GetTicksNS();
+        t_pres_ns = tp1 - tp0;
+#if !defined(RG_SDL2) && !defined(__ANDROID__)
+        if (last_pres_end > 0) {
+            const double p_ms = (double)(tp1 - last_pres_end) / 1e6;
+            if (p_ms >= 5.0 && p_ms <= 40.0) period_ms_ema += 0.10 * (p_ms - period_ms_ema);
+        }
+        last_pres_end = tp1;
+        if (due > 0) {
+            const double w_ms = (double)(tp0 - t_work0) / 1e6;
+            if (w_ms >= 0.0 && w_ms <= 25.0) work_ms_ema += 0.15 * (w_ms - work_ms_ema);
+        }
+#endif
 #if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
         }
 #endif
@@ -1386,6 +1559,7 @@ int main(int argc, char** argv) {
 #endif
     if (audio) SDL_DestroyAudioStream(audio);
     for (SDL_Gamepad* g : pads) SDL_CloseGamepad(g);
+    touch_pad.release();
     fr.release();
     SDL_DestroyRenderer(ren);
 #if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)

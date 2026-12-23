@@ -259,7 +259,7 @@ void vdp1_draw(saturn_t *s)
             }
             if (draw) {
                 vlog_draw_cmd(s, &d);
-                if (!s->skip_video) {
+                if (s->skip_video != 1) {
                     int16_t cy0, cy1;
                     int work;
                     cmd_y_bounds(&d, &cy0, &cy1, &work);
@@ -292,7 +292,7 @@ void vdp1_draw(saturn_t *s)
             break;
         }
     }
-    if (ncmds > 0 && !s->skip_video) {
+    if (ncmds > 0 && s->skip_video != 1) {
         uint8_t *fb = v->fb[v->draw_fb];
 #if !defined(_WIN32)
         if (total_work >= 400 && !has_uclip_out && max_y >= VDP1_STRIPS) {

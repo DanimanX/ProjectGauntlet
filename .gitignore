@@ -20,7 +20,13 @@ baserom/*
 build/*
 !build/.gitkeep
 recomp/build-*/
+recomp/packaging/android/local.properties
+recomp/packaging/android/.gradle/
+recomp/packaging/android/build/
+recomp/packaging/android/app/.cxx/
+recomp/packaging/android/app/build/
 dist/
+*.apk
 *.o
 *.obj
 *.elf

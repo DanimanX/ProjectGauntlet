@@ -1206,6 +1206,13 @@ void vdp2_render_frame(saturn_t *s)
     const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
     const int height = dd_interlace ? (v->disp_lines * 2) : v->disp_lines;
     vlog_compose(s);
+    if (s->skip_video == 2) {
+        v->frame_w = width;
+        v->frame_h = height;
+        memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
+        v->line_regs_used = 0;
+        return;
+    }
 #if !defined(_WIN32)
     vdp2_pool_init(s);
     /* Wait for previous frame's async VDP2 render (normally already done while CPU ran!)
@@ -1258,7 +1265,13 @@ void vdp2_render_frame(saturn_t *s)
     g_vdp2_pool.gen++;
     pthread_cond_broadcast(&g_vdp2_pool.cv_go);
     pthread_mutex_unlock(&g_vdp2_pool.mu);
+#if !defined(RG_SDL2) && !defined(__SWITCH__) && !defined(__ANDROID__)
+    /* On desktop, wait synchronously (~0.25 ms across 3 threads) to eliminate 1 full frame of
+     * async software-VDP2 input latency. Handhelds and Android keep async overlap for throughput. */
+    vdp2_sync(s);
+#else
     if (v->frame_w == 0) { v->frame_w = width; v->frame_h = height; }
+#endif
 #else
     if (v->cram_dirty) {
         vdp2_build_cram_lut(v);

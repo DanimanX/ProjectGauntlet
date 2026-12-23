@@ -23,6 +23,7 @@ public:
     void next_tab();
     void prev_tab();
     MenuAction handle_key(SDL_Keycode k, Settings& st);
+    MenuAction handle_tap(float nx, float ny, int ow, int oh, Settings& st);
     void render(SDL_Renderer* ren, int ow, int oh, const Settings& st, const char* version) const;
 
 private:

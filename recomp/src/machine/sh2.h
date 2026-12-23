@@ -89,6 +89,9 @@ void sh2_init(sh2_t *c, const sh2_bus_t *bus, int is_slave);
 void sh2_reset(sh2_t *c);
 /* Run until c->cycles >= until (or the CPU sleeps). */
 void sh2_run(sh2_t *c, int64_t until);
+/* Spin-wait and Z-sort fast paths shared by the native slice loop and the interpreter. */
+int sh2_check_idle(sh2_t *c, uint32_t pc0, int64_t until);
+int sh2_check_zsort_fastpath(sh2_t *c, uint32_t pc, int64_t until);
 
 /* Native blocks stop where the interpreter would: after an instruction that reaches the end of
  * the slice being run (sh2_slice_until) or that may have changed what interrupt is pending
