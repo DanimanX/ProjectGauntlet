@@ -5,7 +5,7 @@
 
 int v1_replay_init(v1_replay_t *r, int scale)
 {
-    const size_t n = (size_t)V1_FB_W * scale * V1_FB_H * scale;
+    const size_t n = (size_t)V1_FB_W * scale * V1_FB_H_MAX * scale;
     r->scale = scale;
     r->fb[0] = (uint16_t *)calloc(n, 2);
     r->fb[1] = (uint16_t *)calloc(n, 2);
@@ -22,7 +22,7 @@ void v1_replay_free(v1_replay_t *r)
 void v1_replay_event(v1_replay_t *r, const video_log_t *l, const vlog_event_t *e)
 {
     const int n = r->scale, pitch = V1_FB_W * n;
-    const v1_target_t t = { NULL, r->fb[e->fb & 1], n };
+    const v1_target_t t = { NULL, r->fb[e->fb & 1], n, e->die ? V1_FB_H_MAX : V1_FB_H };
     switch (e->type) {
     case VE_ERASE:
         v1_erase(&t, e->x0, e->y0, e->x1, e->y1, e->value);

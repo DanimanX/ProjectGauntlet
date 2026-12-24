@@ -24,6 +24,7 @@ typedef struct {
     uint16_t value;
     uint32_t first, count;          /* VE_DRAW: commands; VE_CPUFB: px[first..] holds count pairs */
     int snap;                       /* VE_DRAW: VDP1 VRAM snapshot; VE_COMPOSE: VDP2 snapshot */
+    int die;                        /* VE_ERASE / VE_DRAW: FBCR.DIE 512-line progressive mode */
 } vlog_event_t;
 
 typedef struct {
@@ -33,6 +34,7 @@ typedef struct {
     int width, height;              /* picture size (actual VDP2 output pixels: 320/352/640/704 x 224/240/448/480) */
     int disp_width;                 /* TVMD width (window coordinates are hi-res above 352) */
     int dd_interlace;               /* double-density interlace (TVMD bits 7:6 == 3) */
+    int vdp1_die;                   /* display VDP1 framebuffer was drawn with FBCR.DIE (512 lines) */
     int reg_lines;                  /* number of valid rows in regs[] (<= 256) */
     int display_fb;                 /* VDP1 framebuffer shown */
     int eight;                      /* VDP1 8-bit framebuffer mode (TVMR bit 0) */

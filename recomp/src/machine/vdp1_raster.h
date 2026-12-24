@@ -30,6 +30,7 @@ extern "C" {
 
 #define V1_FB_W 512                 /* framebuffer words per line at 1x */
 #define V1_FB_H 256
+#define V1_FB_H_MAX 512             /* double-density interlace (FBCR.DIE) progressive height */
 
 enum { V1K_RECT = 0, V1K_QUAD = 1, V1K_LINE = 2 };
 enum { V1J_DDA = 2 };              /* v1_job_t.uplus flag: distorted-sprite / polygon line walk */
@@ -65,7 +66,8 @@ typedef struct {
 typedef struct {
     uint8_t *be;
     uint16_t *ne;
-    int scale;                      /* N: the buffer is (V1_FB_W*N) x (V1_FB_H*N) words */
+    int scale;                      /* N: the buffer is (V1_FB_W*N) x (fb_h*N) words */
+    int fb_h;                       /* 0 => V1_FB_H (256); V1_FB_H_MAX (512) for FBCR.DIE */
 } v1_target_t;
 
 /* Appends the jobs of one command at scale N (1..8). Returns the number added, or -1 if

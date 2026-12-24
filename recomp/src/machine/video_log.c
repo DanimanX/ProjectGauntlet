@@ -92,8 +92,9 @@ void vlog_erase(saturn_t *s, int fb, int x0, int y0, int x1, int y1, uint16_t va
     sync_cpu(s, l);
     vlog_event_t *e = add_event(l, VE_ERASE);
     e->fb = fb; e->x0 = x0; e->y0 = y0; e->x1 = x1; e->y1 = y1; e->value = value;
-    const v1_target_t t = { l->shadow[fb], NULL, 1 };
-    v1_erase(&t, x0, y0, x1, y1, value);
+    e->die = (s->vdp1.fbcr & 8) != 0;
+    const v1_target_t t = { l->shadow[fb], NULL, 1, V1_FB_H };
+    v1_erase(&t, x0, y0, x1, y1 < V1_FB_H ? y1 : V1_FB_H - 1, value);
 }
 
 void vlog_draw_begin(saturn_t *s, int fb)
@@ -108,6 +109,7 @@ void vlog_draw_begin(saturn_t *s, int fb)
     e->fb = fb;
     e->first = l->ncmd;
     e->snap = l->nvram - 1;
+    e->die = (s->vdp1.fbcr & 8) != 0;
 }
 
 void vlog_draw_cmd(saturn_t *s, const v1_cmd_t *c)
@@ -138,10 +140,13 @@ void vlog_compose(saturn_t *s)
     memcpy(p->vram, v->vram, sizeof p->vram);
     memcpy(p->cram, v->cram, sizeof p->cram);
     const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
+    int spr_die = 0;
+    vdp1_fb_ptr(s, s->vdp1.draw_fb ^ 1, &spr_die);
     p->width = v->disp_width;
     p->height = dd_interlace ? (v->disp_lines * 2) : v->disp_lines;
     p->disp_width = v->disp_width;
     p->dd_interlace = dd_interlace;
+    p->vdp1_die = spr_die;
     p->reg_lines = v->disp_lines < 256 ? v->disp_lines : 256;
     for (int y = 0; y < p->reg_lines; y++)
         memcpy(p->regs[y], v->line_regs_valid[y] ? v->line_regs[y] : v->regs, sizeof p->regs[y]);

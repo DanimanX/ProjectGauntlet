@@ -26,7 +26,7 @@ static_assert(sizeof(v1_cmd_t) == 60, "v1_cmd_t layout is read by vdp1_common.gl
 static_assert(sizeof(v1_job_t) == 32, "v1_job_t layout is read by vdp1_common.glsl");
 
 namespace {
-constexpr uint32_t kVram = 0x80000, kTile = 16;
+constexpr uint32_t kVram = 0x80000, kTileW = 16, kTileH = 8;
 constexpr SDL_GPUBufferUsageFlags kRO = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
 constexpr SDL_GPUBufferUsageFlags kRW = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
 uint32_t groups(uint32_t n, uint32_t g) { return (n + g - 1) / g; }
@@ -70,10 +70,10 @@ bool GpuVideo::init(SDL_GPUDevice* dev, int scale) {
 #define FH_SH(name) name##_spv, sizeof name##_spv
 #endif
     p_prep_ = make_pipeline(FH_SH(vdp1_prep), 0, 3, 1, 0, 1, 64, 1);
-    p_raster_ = make_pipeline(FH_SH(vdp1_raster), 0, 6, 1, 0, 1, 16, 16);
+    p_raster_ = make_pipeline(FH_SH(vdp1_raster), 0, 6, 1, 0, 1, 16, 8);
     p_erase_ = make_pipeline(FH_SH(vdp1_erase), 0, 0, 1, 0, 1, 16, 16);
     p_cpufb_ = make_pipeline(FH_SH(vdp1_cpufb), 0, 1, 1, 0, 1, 64, 1);
-    p_compose_ = make_pipeline(FH_SH(vdp2_compose), 0, 4, 0, 1, 1, 16, 16);
+    p_compose_ = make_pipeline(FH_SH(vdp2_compose), 0, 4, 0, 1, 1, 64, 1);
     p_xbr_ = make_pipeline(FH_SH(xbr), 1, 0, 0, 1, 1, 16, 16);
     p_crt_ = make_pipeline(FH_SH(crt), 1, 0, 0, 1, 1, 16, 16);
 #undef FH_SH
@@ -112,9 +112,10 @@ bool GpuVideo::ensure(Buf& b, uint32_t bytes, SDL_GPUBufferUsageFlags usage) {
 
 bool GpuVideo::set_scale(int scale) {
     scale_ = std::clamp(scale, 1, 8);
+    fb_h_ = V1_FB_H;
     for (Buf& b : fb_) {
         if (b.b) { SDL_ReleaseGPUBuffer(dev_, b.b); b = Buf{}; }
-        if (!ensure(b, (uint32_t)(V1_FB_W * scale_ * V1_FB_H * scale_) * 4u, kRW)) return false;
+        if (!ensure(b, (uint32_t)(V1_FB_W * scale_ * fb_h_ * scale_) * 4u, kRW)) return false;
     }
     // Clear both framebuffers (buffer contents start undefined).
     SDL_GPUCommandBuffer* cb = SDL_AcquireGPUCommandBuffer(dev_);
@@ -124,12 +125,47 @@ bool GpuVideo::set_scale(int scale) {
         rw.buffer = b.b;
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, nullptr, 0, &rw, 1);
         SDL_BindGPUComputePipeline(pass, p_erase_);
-        struct { int32_t x0, y0, x1, y1; uint32_t value, scale, p0, p1; } u{0, 0, V1_FB_W * scale_, V1_FB_H * scale_, 0, (uint32_t)scale_, 0, 0};
+        struct { int32_t x0, y0, x1, y1; uint32_t value, scale, p0, p1; } u{0, 0, V1_FB_W * scale_, fb_h_ * scale_, 0, (uint32_t)scale_, 0, 0};
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
         SDL_DispatchGPUCompute(pass, groups((uint32_t)u.x1, 16), groups((uint32_t)u.y1, 16), 1);
         SDL_EndGPUComputePass(pass);
     }
     return SDL_SubmitGPUCommandBuffer(cb);
+}
+
+bool GpuVideo::ensure_fb_height(SDL_GPUCommandBuffer* cb, int need_h) {
+    if (need_h <= fb_h_) return true;
+    const int old_h = fb_h_;
+    const uint32_t old_bytes = (uint32_t)(V1_FB_W * scale_ * old_h * scale_) * 4u;
+    const uint32_t new_bytes = (uint32_t)(V1_FB_W * scale_ * need_h * scale_) * 4u;
+    for (Buf& b : fb_) {
+        SDL_GPUBufferCreateInfo ci{};
+        ci.usage = kRW;
+        ci.size = new_bytes;
+        SDL_GPUBuffer* nb = SDL_CreateGPUBuffer(dev_, &ci);
+        if (!nb) return false;
+        if (b.b) {
+            SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cb);
+            SDL_GPUBufferLocation src{b.b, 0};
+            SDL_GPUBufferLocation dst{nb, 0};
+            SDL_CopyGPUBufferToBuffer(cp, &src, &dst, old_bytes, false);
+            SDL_EndGPUCopyPass(cp);
+            SDL_ReleaseGPUBuffer(dev_, b.b);
+        }
+        b.b = nb;
+        b.size = new_bytes;
+        SDL_GPUStorageBufferReadWriteBinding rw{};
+        rw.buffer = b.b;
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, nullptr, 0, &rw, 1);
+        SDL_BindGPUComputePipeline(pass, p_erase_);
+        struct { int32_t x0, y0, x1, y1; uint32_t value, scale, p0, p1; } u{
+            0, old_h * scale_, V1_FB_W * scale_, need_h * scale_, 0, (uint32_t)scale_, 0, 0};
+        SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
+        SDL_DispatchGPUCompute(pass, groups((uint32_t)u.x1, 16), groups((uint32_t)(u.y1 - u.y0), 16), 1);
+        SDL_EndGPUComputePass(pass);
+    }
+    fb_h_ = need_h;
+    return true;
 }
 
 bool GpuVideo::ensure_tex(SDL_GPUTexture*& t, int& tw, int& th, int w, int h) {
@@ -191,46 +227,113 @@ SDL_GPUTexture* GpuVideo::post(SDL_GPUCommandBuffer* cb, int xbr_scale, int crt,
 bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
     const auto t0 = std::chrono::steady_clock::now();
     const int N = scale_;
-    const int tiles_x = (int)groups((uint32_t)(V1_FB_W * N), kTile), tiles_y = (int)groups((uint32_t)(V1_FB_H * N), kTile);
+    const int tiles_x = (int)groups((uint32_t)(V1_FB_W * N), kTileW);
 
-    // 1. Expand every draw into jobs at N and bin them into 16x16 tiles (in draw order).
+    // Check if any event requires 512-line FBCR.DIE height and grow GPU framebuffers on demand.
+    for (int e = 0; e < log->nev; e++) {
+        const vlog_event_t& ev = log->ev[e];
+        if ((ev.type == VE_ERASE || ev.type == VE_DRAW) && ev.die) {
+            if (!ensure_fb_height(cb, V1_FB_H_MAX)) return false;
+            break;
+        }
+        if (ev.type == VE_COMPOSE && log->v2[ev.snap].vdp1_die) {
+            if (!ensure_fb_height(cb, V1_FB_H_MAX)) return false;
+            break;
+        }
+    }
+
+    // 1. Expand every draw into jobs at N and bin them into 16x8 tiles with exact per-tile-row
+    // X intervals (eliminating bounding-box bloat on diagonal 3D quads).
     jobs_cpu_.clear();
     tiles_cpu_.clear();
     tilejobs_cpu_.clear();
+    fills_cpu_.clear();
     draws_.clear();
     int last_compose = -1;
     for (int e = 0; e < log->nev; e++) {
         const vlog_event_t& ev = log->ev[e];
         if (ev.type == VE_COMPOSE) last_compose = e;
         if (ev.type != VE_DRAW) continue;
-        DrawInfo di{(uint32_t)jobs_cpu_.size(), 0, (uint32_t)tiles_cpu_.size() / 3, 0};
+        const int ev_fb_h = ev.die ? V1_FB_H_MAX : V1_FB_H;
+        const int tiles_y = (int)groups((uint32_t)(ev_fb_h * N), kTileH);
+        DrawInfo di{(uint32_t)jobs_cpu_.size(), 0, (uint32_t)tiles_cpu_.size() / 3, 0,
+                    (uint32_t)fills_cpu_.size(), 0, false, ev_fb_h};
+        bool leading = true;
         for (uint32_t c = 0; c < ev.count; c++) {
             const v1_cmd_t* cmd = &log->cmd[ev.first + c];
+            // Fast path: leading untextured flat axis-aligned quad (e.g. Thunder Force V's HUD
+            // and 480i full-screen clear polygons) executes via p_erase_ with zero tile jobs.
+            if (leading && cmd->kind == V1K_QUAD && !cmd->textured && !cmd->gouraud &&
+                (cmd->ccalc & 3) == 0 && !(cmd->cmd_mode & 0x8100) && ((cmd->cmd_mode & 0x600) != 0x600)) {
+                const bool axis_std = (cmd->y[0] == cmd->y[1] && cmd->y[2] == cmd->y[3] && cmd->x[0] == cmd->x[3] && cmd->x[1] == cmd->x[2]);
+                const bool axis_rot = (cmd->x[0] == cmd->x[1] && cmd->x[2] == cmd->x[3] && cmd->y[0] == cmd->y[3] && cmd->y[1] == cmd->y[2]);
+                if (axis_std || axis_rot) {
+                    int xmin = std::min({cmd->x[0], cmd->x[1], cmd->x[2], cmd->x[3]});
+                    int xmax = std::max({cmd->x[0], cmd->x[1], cmd->x[2], cmd->x[3]});
+                    int ymin = std::min({cmd->y[0], cmd->y[1], cmd->y[2], cmd->y[3]});
+                    int ymax = std::max({cmd->y[0], cmd->y[1], cmd->y[2], cmd->y[3]});
+                    if (xmin < xmax && ymin < ymax && (xmax - xmin) <= 2048 && (ymax - ymin) <= 2048) {
+                        int fx0 = std::max(0, xmin * N);
+                        int fy0 = std::max(0, ymin * N);
+                        int fx1 = std::min({V1_FB_W * N, (cmd->sys_clip_x + 1) * N, (xmax + 1) * N});
+                        int fy1 = std::min({ev_fb_h * N, (cmd->sys_clip_y + 1) * N, (ymax + 1) * N});
+                        if (cmd->cmd_mode & 0x400) {
+                            fx0 = std::max(fx0, cmd->uclip_x0 * N);
+                            fy0 = std::max(fy0, cmd->uclip_y0 * N);
+                            fx1 = std::min(fx1, (cmd->uclip_x1 + 1) * N);
+                            fy1 = std::min(fy1, (cmd->uclip_y1 + 1) * N);
+                        }
+                        if (fx0 < fx1 && fy0 < fy1) fills_cpu_.push_back({fx0, fy0, fx1, fy1, (uint32_t)cmd->colr});
+                        continue;
+                    }
+                }
+            }
+            leading = false;
+            if (cmd->textured && !(cmd->cmd_mode & 0x80)) di.need_prep = true;
             int k;
             if (scratch_.size() < 4096) scratch_.resize(4096);
             while ((k = v1_cmd_jobs(cmd, (uint16_t)c, N, scratch_.data(), (int)scratch_.size())) < 0)
                 scratch_.resize(scratch_.size() * 2);
             jobs_cpu_.insert(jobs_cpu_.end(), scratch_.begin(), scratch_.begin() + k);
         }
+        di.fill_count = (uint32_t)fills_cpu_.size() - di.fill_first;
         di.job_count = (uint32_t)jobs_cpu_.size() - di.job_first;
+        if (!di.job_count) { draws_.push_back(di); continue; }
         counts_.assign((size_t)tiles_x * tiles_y, 0);
-        auto tile_range = [&](const v1_job_t& j, int& tx0, int& ty0, int& tx1, int& ty1) {
+        // Bin each job into only the 16x8 tiles its line actually crosses.
+        auto visit_tiles = [&](const v1_job_t& j, auto&& fn) {
             const v1_cmd_t* cmd = &log->cmd[ev.first + j.cmd];
-            int x0 = std::min(j.x0, j.x1), x1 = std::max(j.x0, j.x1), y0 = std::min(j.y0, j.y1), y1 = std::max(j.y0, j.y1);
-            x0 = std::max(x0, 0); y0 = std::max(y0, 0);
-            x1 = std::min({x1, V1_FB_W * N - 1, (cmd->sys_clip_x + 1) * N - 1});
-            y1 = std::min({y1, V1_FB_H * N - 1, (cmd->sys_clip_y + 1) * N - 1});
-            if (x0 > x1 || y0 > y1) return false;
-            tx0 = x0 / (int)kTile; tx1 = x1 / (int)kTile; ty0 = y0 / (int)kTile; ty1 = y1 / (int)kTile;
-            return true;
+            int cx0 = std::max(0, std::min(j.x0, j.x1));
+            int cy0 = std::max(0, std::min(j.y0, j.y1));
+            int cx1 = std::min({std::max(j.x0, j.x1), V1_FB_W * N - 1, (cmd->sys_clip_x + 1) * N - 1});
+            int cy1 = std::min({std::max(j.y0, j.y1), ev_fb_h * N - 1, (cmd->sys_clip_y + 1) * N - 1});
+            if (cx0 > cx1 || cy0 > cy1) return;
+            const int ty0 = cy0 / (int)kTileH, ty1 = cy1 / (int)kTileH;
+            const int dx = j.x1 - j.x0, dy = j.y1 - j.y0;
+            if (dy == 0 || ty0 == ty1 || dx == 0) {
+                const int tx0 = cx0 / (int)kTileW, tx1 = cx1 / (int)kTileW;
+                for (int ty = ty0; ty <= ty1; ty++)
+                    for (int tx = tx0; tx <= tx1; tx++) fn(tx, ty);
+                return;
+            }
+            const int adx = std::abs(dx), ady = std::abs(dy);
+            const int pad = adx / ady + 2;
+            for (int ty = ty0; ty <= ty1; ty++) {
+                const int ry0 = std::max(cy0, ty * (int)kTileH);
+                const int ry1 = std::min(cy1, ty * (int)kTileH + (int)kTileH - 1);
+                const int xa = j.x0 + (int)((int64_t)dx * (ry0 - j.y0) / dy);
+                const int xb = j.x0 + (int)((int64_t)dx * (ry1 - j.y0) / dy);
+                const int rx0 = std::max(cx0, std::min(xa, xb) - pad);
+                const int rx1 = std::min(cx1, std::max(xa, xb) + pad);
+                if (rx0 > rx1) continue;
+                const int tx0 = rx0 / (int)kTileW, tx1 = rx1 / (int)kTileW;
+                for (int tx = tx0; tx <= tx1; tx++) fn(tx, ty);
+            }
         };
         for (uint32_t k = di.job_first; k < di.job_first + di.job_count; k++) {
-            int tx0, ty0, tx1, ty1;
-            if (!tile_range(jobs_cpu_[k], tx0, ty0, tx1, ty1)) continue;
-            for (int ty = ty0; ty <= ty1; ty++)
-                for (int tx = tx0; tx <= tx1; tx++) counts_[(size_t)ty * tiles_x + tx]++;
+            visit_tiles(jobs_cpu_[k], [&](int tx, int ty) { counts_[(size_t)ty * tiles_x + tx]++; });
         }
-        // active tiles: xy, first, count; counts_ becomes the fill cursor
+        // active tiles: tx | (ty << 16), first, count; counts_ becomes the fill cursor
         const uint32_t base = (uint32_t)tilejobs_cpu_.size();
         uint32_t total = 0;
         for (int ty = 0; ty < tiles_y; ty++)
@@ -246,10 +349,7 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
             }
         tilejobs_cpu_.resize(base + total);
         for (uint32_t k = di.job_first; k < di.job_first + di.job_count; k++) {
-            int tx0, ty0, tx1, ty1;
-            if (!tile_range(jobs_cpu_[k], tx0, ty0, tx1, ty1)) continue;
-            for (int ty = ty0; ty <= ty1; ty++)
-                for (int tx = tx0; tx <= tx1; tx++) tilejobs_cpu_[counts_[(size_t)ty * tiles_x + tx]++] = k;
+            visit_tiles(jobs_cpu_[k], [&](int tx, int ty) { tilejobs_cpu_[counts_[(size_t)ty * tiles_x + tx]++] = k; });
         }
         di.tile_count = (uint32_t)tiles_cpu_.size() / 3 - di.tile_first;
         draws_.push_back(di);
@@ -320,7 +420,8 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
         rw.buffer = fb_[ev.fb & 1].b;
         switch (ev.type) {
         case VE_ERASE: {
-            const int x1 = std::min(ev.x1, V1_FB_W), y1 = std::min(ev.y1, V1_FB_H - 1);
+            const int max_y = (ev.die ? V1_FB_H_MAX : V1_FB_H) - 1;
+            const int x1 = std::min(ev.x1, V1_FB_W), y1 = std::min(ev.y1, max_y);
             struct { int32_t x0, y0, x1, y1; uint32_t value, scale, p0, p1; } u{
                 ev.x0 * N, ev.y0 * N, x1 * N, (y1 + 1) * N, ev.value, (uint32_t)N, 0, 0};
             if (u.x1 <= u.x0 || u.y1 <= u.y0) break;
@@ -344,16 +445,25 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
         }
         case VE_DRAW: {
             const DrawInfo& di = draws_[draw_no++];
+            for (uint32_t fi = 0; fi < di.fill_count; fi++) {
+                const RectFill& rf = fills_cpu_[di.fill_first + fi];
+                struct { int32_t x0, y0, x1, y1; uint32_t value, scale, p0, p1; } u{
+                    rf.x0, rf.y0, rf.x1, rf.y1, rf.value, (uint32_t)N, 0, 0};
+                SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, nullptr, 0, &rw, 1);
+                SDL_BindGPUComputePipeline(pass, p_erase_);
+                SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
+                SDL_DispatchGPUCompute(pass, groups((uint32_t)(u.x1 - u.x0), 16), groups((uint32_t)(u.y1 - u.y0), 16), 1);
+                SDL_EndGPUComputePass(pass);
+            }
             if (!di.job_count || !di.tile_count) break;
-            struct { uint32_t a, b, cmd_base, vram_base; } u;
-            {   // end-code stops
+            if (di.need_prep) {   // end-code stops (skipped when all sprites have ECD=1)
+                struct { uint32_t a, b, cmd_base, vram_base; } u{di.job_first, di.job_count, ev.first, (uint32_t)ev.snap * kVram};
                 SDL_GPUStorageBufferReadWriteBinding sw{};
                 sw.buffer = stops_.b;
                 SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, nullptr, 0, &sw, 1);
                 SDL_BindGPUComputePipeline(pass, p_prep_);
                 SDL_GPUBuffer* ro[3] = {vram1_.b, cmds_.b, jobs_.b};
                 SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 3);
-                u = {di.job_first, di.job_count, ev.first, (uint32_t)ev.snap * kVram};
                 SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
                 SDL_DispatchGPUCompute(pass, groups(di.job_count, 64), 1, 1);
                 SDL_EndGPUComputePass(pass);
@@ -362,8 +472,8 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
             SDL_BindGPUComputePipeline(pass, p_raster_);
             SDL_GPUBuffer* ro[6] = {vram1_.b, cmds_.b, jobs_.b, stops_.b, tiles_.b, tilejobs_.b};
             SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 6);
-            struct { uint32_t tile_first, scale, cmd_base, vram_base, fmv, p0, p1, p2; } ur{
-                di.tile_first, (uint32_t)N, ev.first, (uint32_t)ev.snap * kVram, fmv_smooth_ ? 1u : 0u, 0, 0, 0};
+            struct { uint32_t tile_first, scale, cmd_base, vram_base, fmv, fb_h, p1, p2; } ur{
+                di.tile_first, (uint32_t)N, ev.first, (uint32_t)ev.snap * kVram, fmv_smooth_ ? 1u : 0u, (uint32_t)di.fb_h, 0, 0};
             SDL_PushGPUComputeUniformData(cb, 0, &ur, sizeof ur);
             SDL_DispatchGPUCompute(pass, di.tile_count, 1, 1);
             SDL_EndGPUComputePass(pass);
@@ -380,10 +490,10 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
             SDL_BindGPUComputePipeline(pass, p_compose_);
             SDL_GPUBuffer* ro[4] = {v2vram_.b, cram_.b, regs_.b, fb_[v2->display_fb & 1].b};
             SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 4);
-            struct { int32_t width, height, scale, disp_width, eight, fmv, dd_interlace, p1; } u{
-                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, v2->dd_interlace, 0};
+            struct { int32_t width, height, scale, disp_width, eight, fmv, dd_interlace, vdp1_die; } u{
+                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, v2->dd_interlace, v2->vdp1_die};
             SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-            SDL_DispatchGPUCompute(pass, groups((uint32_t)out_w_, 16), groups((uint32_t)out_h_, 16), 1);
+            SDL_DispatchGPUCompute(pass, groups((uint32_t)out_w_, 64), (uint32_t)out_h_, 1);
             SDL_EndGPUComputePass(pass);
             composed = true;
             break;
@@ -428,7 +538,7 @@ bool GpuVideo::read_texture(SDL_GPUTexture* t, int w, int h, std::vector<uint32_
 }
 
 bool GpuVideo::read_fb(int which, std::vector<uint16_t>& words) {
-    const uint32_t n = (uint32_t)(V1_FB_W * scale_ * V1_FB_H * scale_), size = n * 4;
+    const uint32_t n = (uint32_t)(V1_FB_W * scale_ * fb_h_ * scale_), size = n * 4;
     SDL_GPUTransferBufferCreateInfo ti{};
     ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     ti.size = size;

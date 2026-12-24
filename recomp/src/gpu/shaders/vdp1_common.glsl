@@ -6,7 +6,12 @@
 #define JOB_WORDS 8u
 
 uint vram_byte(uint a) { a = (a & 0x7FFFFu) + VRAM_BASE; return (VRAM[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu; }
-uint vram16(uint a) { a &= 0x7FFFEu; return vram_byte(a) << 8 | vram_byte(a + 1u); }
+uint vram16(uint a) {
+    a = (a & 0x7FFFEu) + VRAM_BASE;
+    uint w = VRAM[a >> 2];
+    uint h = (a & 2u) != 0u ? (w >> 16) : (w & 0xFFFFu);
+    return ((h & 0xFFu) << 8) | (h >> 8);
+}
 
 int sx16(uint w) { return int(w << 16) >> 16; }        // low half, signed
 int sx16h(uint w) { return int(w) >> 16; }             // high half, signed

@@ -556,11 +556,11 @@ static int render_nbg_line(const vdp2_t *v, const uint16_t *r, int n, int y, int
 
 /* ------------------------------------------------------------ sprites */
 
-static int render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int width, px_t *out)
+static int render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int width,
+                              const uint8_t *fb, int vdp1_die, px_t *out)
 {
     const vdp2_t *v = &s->vdp2;
     const vdp1_t *v1 = &s->vdp1;
-    const uint8_t *fb = v1->fb[v1->draw_fb ^ 1];
     uint16_t spctl = REG(r, 0xE0);
     int type = spctl & 0xF, clmd = (spctl >> 5) & 1;
     int caos = (REG(r, 0xE6) >> 4) & 7;
@@ -568,9 +568,10 @@ static int render_sprite_line(const saturn_t *s, const uint16_t *r, int y, int w
     int cccs = (spctl >> 12) & 3, ccn = (spctl >> 8) & 7;
     const int eight = (v1->tvmr & 1) != 0;
     const int dd_interlace = ((v->regs[0] >> 6) & 3) == 3;
-    const int sy_div = dd_interlace ? 1 : 0;
+    const int sy_div = (dd_interlace && !vdp1_die) ? 1 : 0;
     const int src_y = y >> sy_div;
-    if (src_y >= 256) return 0;
+    const int fb_h = vdp1_die ? 512 : 256;
+    if (src_y >= fb_h) return 0;
     const int win_en = window_enabled(r, L_SPR);
     uint8_t spr_prio[8], spr_ratio[8];
     for (int i = 0; i < 8; i++) {
@@ -992,7 +993,8 @@ static inline uint32_t apply_co(uint32_t rgb, int orr, int og, int ob)
     return (uint32_t)(R << 16 | G << 8 | B);
 }
 
-static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
+static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step,
+                             const uint8_t *spr_fb, int spr_die)
 {
     vdp2_t *v = &s->vdp2;
     const int width = v->disp_width;
@@ -1016,7 +1018,7 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
         int nactive = 0;
 
         /* Render only enabled layers and omit completely transparent rows from compositing. */
-        if (render_sprite_line(s, r, y, width, lay[L_SPR]))
+        if (render_sprite_line(s, r, y, width, spr_fb, spr_die, lay[L_SPR]))
             active[nactive++] = L_SPR;
 
         if ((bgon & 0x10) && render_rbg0_line(v, r, y, width, lay[L_RBG0]))
@@ -1128,6 +1130,8 @@ static void vdp2_render_band(saturn_t *s, int y_start, int y_end, int y_step)
 #endif
 typedef struct {
     saturn_t sat_snap;          /* only vdp2 + vdp1.fb/tvmr are populated for async render */
+    uint8_t vdp1_fb512[0x80000];
+    int vdp1_die;
     uint32_t *frame_buf[2];
     int back_idx;
     int pending;
@@ -1156,7 +1160,11 @@ static void *vdp2_worker_fn(void *arg)
         int y0 = g_vdp2_pool.y0[id], y1 = g_vdp2_pool.y1[id];
         pthread_mutex_unlock(&g_vdp2_pool.mu);
 
-        if (y0 < y1) vdp2_render_band(&g_vdp2_pool.sat_snap, y0, y1, VDP2_WORKERS);
+        if (y0 < y1) {
+            const uint8_t *sfb = g_vdp2_pool.vdp1_die ? g_vdp2_pool.vdp1_fb512
+                                                      : g_vdp2_pool.sat_snap.vdp1.fb[g_vdp2_pool.sat_snap.vdp1.draw_fb ^ 1];
+            vdp2_render_band(&g_vdp2_pool.sat_snap, y0, y1, VDP2_WORKERS, sfb, g_vdp2_pool.vdp1_die);
+        }
 
         pthread_mutex_lock(&g_vdp2_pool.mu);
         if (--g_vdp2_pool.remaining == 0)
@@ -1244,9 +1252,18 @@ void vdp2_render_frame(saturn_t *s)
     sv->frame = g_vdp2_pool.frame_buf[g_vdp2_pool.back_idx];
     sv1->tvmr = s->vdp1.tvmr;
     sv1->draw_fb = s->vdp1.draw_fb;
-    size_t fb_bytes = (size_t)v->disp_lines * 1024u;
-    if (fb_bytes > sizeof sv1->fb[0]) fb_bytes = sizeof sv1->fb[0];
-    memcpy(sv1->fb[sv1->draw_fb ^ 1], s->vdp1.fb[s->vdp1.draw_fb ^ 1], fb_bytes);
+    int spr_die = 0;
+    const uint8_t *src_fb = vdp1_fb_ptr(s, s->vdp1.draw_fb ^ 1, &spr_die);
+    g_vdp2_pool.vdp1_die = spr_die;
+    if (spr_die) {
+        size_t fb_bytes = (size_t)height * 1024u;
+        if (fb_bytes > sizeof g_vdp2_pool.vdp1_fb512) fb_bytes = sizeof g_vdp2_pool.vdp1_fb512;
+        memcpy(g_vdp2_pool.vdp1_fb512, src_fb, fb_bytes);
+    } else {
+        size_t fb_bytes = (size_t)v->disp_lines * 1024u;
+        if (fb_bytes > sizeof sv1->fb[0]) fb_bytes = sizeof sv1->fb[0];
+        memcpy(sv1->fb[sv1->draw_fb ^ 1], src_fb, fb_bytes);
+    }
 
     if (v->cram_dirty) {
         vdp2_build_cram_lut(sv);
@@ -1279,7 +1296,9 @@ void vdp2_render_frame(saturn_t *s)
     }
     v->frame_w = width;
     v->frame_h = height;
-    vdp2_render_band(s, 0, height, 1);
+    int spr_die = 0;
+    const uint8_t *src_fb = vdp1_fb_ptr(s, s->vdp1.draw_fb ^ 1, &spr_die);
+    vdp2_render_band(s, 0, height, 1, src_fb, spr_die);
 #endif
     memset(v->line_regs_valid, 0, sizeof v->line_regs_valid);
     v->line_regs_used = 0;

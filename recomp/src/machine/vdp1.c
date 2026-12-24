@@ -17,11 +17,30 @@
 static inline uint16_t vr16(const vdp1_t *v, uint32_t a) { a &= 0x7FFFE; return (uint16_t)(v->vram[a] << 8 | v->vram[a + 1]); }
 
 
+/* Extended 512-line backing buffers for FBCR.DIE=1 double-density interlace (progressive
+ * 480-line rendering without changing sizeof(saturn_t) or breaking existing save states). */
+static uint8_t g_vdp1_fb512[2][0x80000];
+static uint8_t g_vdp1_fb_die[2];
+
+void vdp1_clear_ext(void)
+{
+    memset(g_vdp1_fb512, 0, sizeof g_vdp1_fb512);
+    memset(g_vdp1_fb_die, 0, sizeof g_vdp1_fb_die);
+}
+
+const uint8_t *vdp1_fb_ptr(const saturn_t *s, int which, int *is_die)
+{
+    which &= 1;
+    if (is_die) *is_die = g_vdp1_fb_die[which];
+    return g_vdp1_fb_die[which] ? g_vdp1_fb512[which] : s->vdp1.fb[which];
+}
+
 void vdp1_reset(saturn_t *s)
 {
     vdp1_t *v = &s->vdp1;
     memset(v->vram, 0, sizeof v->vram);
     memset(v->fb, 0, sizeof v->fb);
+    vdp1_clear_ext();
     v->draw_fb = 0;
     v->tvmr = v->fbcr = v->ptmr = 0;
     v->ewdr = 0; v->ewlr = 0; v->ewrr = (uint16_t)((320 / 8) << 9 | 223);
@@ -34,11 +53,25 @@ static int sext13(uint16_t v) { return (int)(int16_t)(uint16_t)(v << 3) >> 3; }
 static void erase_fb(saturn_t *s, int which)
 {
     vdp1_t *v = &s->vdp1;
-    const v1_target_t t = { v->fb[which], NULL, 1 };
+    const int die = (v->fbcr & 8) != 0;
     const int x0 = ((v->ewlr >> 9) & 0x3F) * 8, y0 = v->ewlr & 0x1FF;
     const int x1 = ((v->ewrr >> 9) & 0x7F) * 8, y1 = v->ewrr & 0x1FF;
-    vlog_erase(s, which, x0, y0, x1, y1, v->ewdr);
-    v1_erase(&t, x0, y0, x1, y1, v->ewdr);
+    if (die) {
+        const int ey0 = y0 * 2;
+        int ey1 = (y1 + 1) * 2 - 1;
+        if (ey1 >= V1_FB_H_MAX) ey1 = V1_FB_H_MAX - 1;
+        g_vdp1_fb_die[which & 1] = 1;
+        vlog_erase(s, which, x0, ey0, x1, ey1, v->ewdr);
+        const v1_target_t t512 = { g_vdp1_fb512[which & 1], NULL, 1, V1_FB_H_MAX };
+        v1_erase(&t512, x0, ey0, x1, ey1, v->ewdr);
+        const v1_target_t t256 = { v->fb[which & 1], NULL, 1, V1_FB_H };
+        v1_erase(&t256, x0, ey0, x1, ey1 < V1_FB_H ? ey1 : V1_FB_H - 1, v->ewdr);
+    } else {
+        g_vdp1_fb_die[which & 1] = 0;
+        vlog_erase(s, which, x0, y0, x1, y1, v->ewdr);
+        const v1_target_t t = { v->fb[which & 1], NULL, 1, V1_FB_H };
+        v1_erase(&t, x0, y0, x1, y1, v->ewdr);
+    }
 }
 
 /* Decoded command batch for direct 1x rasterization and multi-band parallel rendering. */
@@ -50,9 +83,9 @@ typedef struct {
 static v1_bcmd_t *g_v1_cmds;
 static int g_v1_cap;
 
-static void cmd_y_bounds(const v1_cmd_t *c, int16_t *y0_out, int16_t *y1_out, int *work_out)
+static void cmd_y_bounds(const v1_cmd_t *c, int16_t *y0_out, int16_t *y1_out, int *work_out, int fb_h)
 {
-    int y0 = 0, y1 = V1_FB_H - 1, w = 16;
+    int y0 = 0, y1 = fb_h - 1, w = 16;
     if (c->kind == V1K_RECT) {
         y0 = c->y[0]; y1 = c->y[0] + c->y[1] - 1;
         w = c->y[1] > 0 ? c->y[1] : 0;
@@ -78,7 +111,7 @@ static void cmd_y_bounds(const v1_cmd_t *c, int16_t *y0_out, int16_t *y1_out, in
     }
     if (y0 < 0) y0 = 0;
     if (y1 > c->sys_clip_y) y1 = c->sys_clip_y;
-    if (y1 >= V1_FB_H) y1 = V1_FB_H - 1;
+    if (y1 >= fb_h) y1 = fb_h - 1;
     if ((c->cmd_mode & 0x600) == 0x400) {
         if (y0 < c->uclip_y0) y0 = c->uclip_y0;
         if (y1 > c->uclip_y1) y1 = c->uclip_y1;
@@ -170,10 +203,21 @@ static void vdp1_pool_init(void)
 void vdp1_draw(saturn_t *s)
 {
     vdp1_t *v = &s->vdp1;
+    const int die = (v->fbcr & 8) != 0;
+    const int fb_h = die ? V1_FB_H_MAX : V1_FB_H;
     uint32_t addr = 0, ret = 0;
     int has_ret = 0, count = 0;
     int ncmds = 0, total_work = 0, max_y = 0, has_uclip_out = 0;
     v->edsr = (uint16_t)((v->edsr & 2) ? 1 : 0);
+    if (die) {
+        if (!g_vdp1_fb_die[v->draw_fb]) {
+            memcpy(g_vdp1_fb512[v->draw_fb], v->fb[v->draw_fb], sizeof v->fb[0]);
+            memset(g_vdp1_fb512[v->draw_fb] + sizeof v->fb[0], 0, sizeof v->fb[0]);
+            g_vdp1_fb_die[v->draw_fb] = 1;
+        }
+    } else {
+        g_vdp1_fb_die[v->draw_fb] = 0;
+    }
     vlog_draw_begin(s, v->draw_fb);
     for (; count < 20000; count++) {
         uint32_t a = addr & 0x7FFFF;
@@ -262,7 +306,7 @@ void vdp1_draw(saturn_t *s)
                 if (s->skip_video != 1) {
                     int16_t cy0, cy1;
                     int work;
-                    cmd_y_bounds(&d, &cy0, &cy1, &work);
+                    cmd_y_bounds(&d, &cy0, &cy1, &work, fb_h);
                     if (work > 0) {
                         if (ncmds >= g_v1_cap) {
                             g_v1_cap = g_v1_cap ? g_v1_cap * 2 : 512;
@@ -293,7 +337,7 @@ void vdp1_draw(saturn_t *s)
         }
     }
     if (ncmds > 0 && s->skip_video != 1) {
-        uint8_t *fb = v->fb[v->draw_fb];
+        uint8_t *fb = die ? g_vdp1_fb512[v->draw_fb] : v->fb[v->draw_fb];
 #if !defined(_WIN32)
         if (total_work >= 400 && !has_uclip_out && max_y >= VDP1_STRIPS) {
             vdp1_pool_init();
@@ -322,6 +366,7 @@ void vdp1_draw(saturn_t *s)
             (void)has_uclip_out;
             render_strip(fb, v->vram, g_v1_cmds, ncmds, 0, max_y);
         }
+        if (die) memcpy(v->fb[v->draw_fb], g_vdp1_fb512[v->draw_fb], sizeof v->fb[0]);
     }
     vlog_draw_end(s, v->draw_fb);
     v->edsr |= 2;

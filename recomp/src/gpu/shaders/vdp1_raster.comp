@@ -2,23 +2,22 @@
 #extension GL_GOOGLE_include_directive : require
 // FireHearth recomp: draws VDP1 jobs into a framebuffer at scale N.
 //
-// A workgroup is one 16x16 tile; each thread owns one pixel and walks the tile's jobs in
-// draw order. For each job it inverts the line walk of v1_raster_job (Bresenham with an
-// extra pixel on diagonal steps, or the DDA walk of distorted sprites and polygons) to
-// find whether, and as which pixel, the line covers its pixel; every pixel of a line is distinct, so nothing races and the order of
-// overlapping lines (and their blending) is exactly the CPU's.
-layout(local_size_x = 16, local_size_y = 16) in;
+// A workgroup is one 16x8 tile; each thread owns one pixel and walks the tile's jobs in
+// draw order. Jobs are binned with exact per-tile-row X intervals on the CPU, and each
+// thread filters jobs with bbox + zero-division cross-product distance before inverting
+// the line/DDA walk or fetching the 15-word Cmd struct.
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Vram { uint VRAM[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Cmds { uint CMDS[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Jobs { uint JOBS[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Stops { uint STOPS[]; };
-layout(std430, set = 0, binding = 4) readonly buffer Tiles { uint TILES[]; };     // per tile: xy, first, count
+layout(std430, set = 0, binding = 4) readonly buffer Tiles { uint TILES[]; };     // per tile: tx | (ty << 16), first, count
 layout(std430, set = 0, binding = 5) readonly buffer TileJobs { uint TILEJOBS[]; };
 layout(std430, set = 1, binding = 0) buffer Fb { uint FB[]; };                    // one word per pixel
 layout(std140, set = 2, binding = 0) uniform P {
     uint tile_first, scale, cmd_base, vram_base;
-    uint fmv_smooth, pad0, pad1, pad2;
+    uint fmv_smooth, fb_h, pad1, pad2;
 };
 #define CMD_BASE cmd_base
 #define VRAM_BASE vram_base
@@ -26,9 +25,10 @@ layout(std140, set = 2, binding = 0) uniform P {
 #include "vdp1_common.glsl"
 
 int N;
+int FBH;
 
 bool clip_ok(Cmd c, int x, int y) {
-    if (x < 0 || y < 0 || x >= 512 * N || y >= 256 * N) return false;
+    if (x < 0 || y < 0 || x >= 512 * N || y >= FBH * N) return false;
     if (x > (c.sys_clip_x + 1) * N - 1 || y > (c.sys_clip_y + 1) * N - 1) return false;
     if ((c.cmd_mode & 0x400u) != 0u) {
         bool inside = x >= c.uclip_x0 * N && x <= (c.uclip_x1 + 1) * N - 1 &&
@@ -58,14 +58,11 @@ void plot(Cmd c, int x, int y, uint col, uint g, inout uint cur) {
 }
 
 // Step index of the line that covers (x, y), or -1.
-int line_index(Job j, int x, int y, out int n) {
-    int dx = j.x1 - j.x0, dy = j.y1 - j.y0;
-    int adx = abs(dx), ady = abs(dy);
+int line_index_xy(int jx0, int jy0, int dx, int dy, int adx, int ady, int x, int y, out int n) {
     n = max(adx, ady);
     int sx = dx < 0 ? -1 : 1, sy = dy < 0 ? -1 : 1;
-    int a = adx, b = ady, k = (x - j.x0) * sx, m = (y - j.y0) * sy;
-    if (adx < ady) { a = ady; b = adx; k = (y - j.y0) * sy; m = (x - j.x0) * sx; }
-    // major axis: k steps; minor axis: m(k) = ceil((2bk - a) / 2a) steps
+    int a = adx, b = ady, k = (x - jx0) * sx, m = (y - jy0) * sy;
+    if (adx < ady) { a = ady; b = adx; k = (y - jy0) * sy; m = (x - jx0) * sx; }
     if (k < 0 || k > n || m < 0) return -1;
     if (a == 0) return (k == 0 && m == 0) ? 0 : -1;
     int mk = (2 * b * k + a - 1) / (2 * a);
@@ -77,30 +74,43 @@ int line_index(Job j, int x, int y, out int n) {
     return -1;
 }
 
-// Distorted sprites and polygons (V1J_DDA, raster_dda in vdp1_raster.c): point k is
-// start + trunc(d * k / n) on both axes; where both change, an extra pixel at (new x,
-// old y) if dx and dy share a sign, else (old x, new y). Returns the pixel's index
-// q in drawing order (texture u = q * w / P), and kk, the step its Gouraud colour uses.
-ivec2 dda_pt(Job j, int k, int n) { return ivec2(j.x0 + tdiv((j.x1 - j.x0) * k, n), j.y0 + tdiv((j.y1 - j.y0) * k, n)); }
-int dda_index(Job j, int x, int y, bool textured, out int n, out int P, out int kk) {
-    int dx = j.x1 - j.x0, dy = j.y1 - j.y0, adx = abs(dx), ady = abs(dy);
+// Distorted sprites and polygons (V1J_DDA, raster_dda in vdp1_raster.c).
+// Avoids recomputing dda_pt(kmaj) across the main and corner checks.
+ivec2 dda_pt_xy(int jx0, int jy0, int dx, int dy, int k, int n) {
+    return ivec2(jx0 + tdiv(dx * k, n), jy0 + tdiv(dy * k, n));
+}
+int dda_index_xy(int jx0, int jy0, int dx, int dy, int adx, int ady, int x, int y, out int n, out int P, out int kk) {
     n = max(adx, ady);
     P = n + 1 + min(adx, ady);
     kk = 0;
-    if (n == 0) return (x == j.x0 && y == j.y0) ? 0 : -1;
+    if (n == 0) return (x == jx0 && y == jy0) ? 0 : -1;
     bool xm = adx >= ady, same = (dx < 0) == (dy < 0);
-    int kmaj = xm ? (x - j.x0) * (dx < 0 ? -1 : 1) : (y - j.y0) * (dy < 0 ? -1 : 1);
+    int kmaj = xm ? (x - jx0) * (dx < 0 ? -1 : 1) : (y - jy0) * (dy < 0 ? -1 : 1);
     if (kmaj < -1 || kmaj > n) return -1;
+    ivec2 pm = ivec2(0);
+    bool have_pm = false;
     if (kmaj >= 0) {
-        ivec2 p = dda_pt(j, kmaj, n);
-        if (p == ivec2(x, y)) { kk = kmaj; return kmaj + abs(xm ? p.y - j.y0 : p.x - j.x0); }
+        pm = dda_pt_xy(jx0, jy0, dx, dy, kmaj, n);
+        have_pm = true;
+        if (pm == ivec2(x, y)) { kk = kmaj; return kmaj + abs(xm ? pm.y - jy0 : pm.x - jx0); }
     }
-    for (int kc = kmaj; kc <= kmaj + 1; kc++) {
-        if (kc < 1 || kc > n) continue;
-        ivec2 p = dda_pt(j, kc, n), o = dda_pt(j, kc - 1, n);
-        if (p.x == o.x || p.y == o.y) continue;
-        ivec2 e = same ? ivec2(p.x, o.y) : ivec2(o.x, p.y);
-        if (e == ivec2(x, y)) { kk = kc - 1; return kc + abs(xm ? p.y - j.y0 : p.x - j.x0) - 1; }
+    // Check corner pixel for kc = kmaj (between kmaj-1 and kmaj)
+    if (kmaj >= 1 && have_pm) {
+        ivec2 o = dda_pt_xy(jx0, jy0, dx, dy, kmaj - 1, n);
+        if (pm.x != o.x && pm.y != o.y) {
+            ivec2 e = same ? ivec2(pm.x, o.y) : ivec2(o.x, pm.y);
+            if (e == ivec2(x, y)) { kk = kmaj - 1; return kmaj + abs(xm ? pm.y - jy0 : pm.x - jx0) - 1; }
+        }
+    }
+    // Check corner pixel for kc = kmaj + 1 (between kmaj and kmaj+1)
+    int kc = kmaj + 1;
+    if (kc >= 1 && kc <= n) {
+        ivec2 p = dda_pt_xy(jx0, jy0, dx, dy, kc, n);
+        ivec2 o = have_pm ? pm : dda_pt_xy(jx0, jy0, dx, dy, kc - 1, n);
+        if (p.x != o.x && p.y != o.y) {
+            ivec2 e = same ? ivec2(p.x, o.y) : ivec2(o.x, p.y);
+            if (e == ivec2(x, y)) { kk = kc - 1; return kc + abs(xm ? p.y - jy0 : p.x - jx0) - 1; }
+        }
     }
     return -1;
 }
@@ -134,8 +144,6 @@ uint movie_texel(Cmd c, Job j, int i, int n) {         // DDA jobs: i = q, n = P
         for (int a = 0; a < 4; a++) row += wu[a] * rgb_texel(c, int(bu) - 1 + a, int(bv) - 1 + b);
         acc += wv[b] * row;
     }
-    // 8 bits per channel: RGB555 in the low half as the VDP1 stores it, the 3 extra bits
-    // of each channel in bits 16-24 and bit 25 set (read by vdp2_compose at N > 1).
     uvec3 q = uvec3(clamp(acc * 8.0 + 0.5, 0.0, 255.0));
     uvec3 h = q >> 3, l = q & 7u;
     return 0x2000000u | l.b << 22 | l.g << 19 | l.r << 16 | 0x8000u | h.b << 10 | h.g << 5 | h.r;
@@ -143,51 +151,86 @@ uint movie_texel(Cmd c, Job j, int i, int n) {         // DDA jobs: i = q, n = P
 
 void main() {
     N = int(scale);
+    FBH = int(fb_h);
     uint t = tile_first + gl_WorkGroupID.x;
     uint xy = TILES[t * 3u], first = TILES[t * 3u + 1u], count = TILES[t * 3u + 2u];
     int x = int(xy & 0xFFFFu) * 16 + int(gl_LocalInvocationID.x);
-    int y = int(xy >> 16) * 16 + int(gl_LocalInvocationID.y);
-    if (x >= 512 * N || y >= 256 * N) return;
+    int y = int(xy >> 16) * 8 + int(gl_LocalInvocationID.y);
+    if (x >= 512 * N || y >= FBH * N) return;
     uint idx = uint(y) * uint(512 * N) + uint(x);
     uint cur = FB[idx], orig = cur;
+    int max_n = 2048 * N;
     for (uint e = 0u; e < count; e++) {
         uint ji = TILEJOBS[first + e];
-        Job j = load_job(ji);
-        int n, i, gi;
-        bool dda = (j.uplus & 2u) != 0u;
-        Cmd c;
-        if (dda) {
-            c = load_cmd(j.cmd);
-            int P, kk;
-            i = dda_index(j, x, y, c.textured != 0u, n, P, kk);
-            if (i < 0 || n > 2048 * N) continue;
-            gi = kk;
-            if (c.textured != 0u) {
-                if (uint(i) >= STOPS[ji]) continue;
-                int ends = 0;
-                uint col0;
-                bool v0 = true;
-                if (is_movie(c)) col0 = movie_texel(c, j, i, P);
-                else v0 = texel(c, tdiv(i * j.unum, P), int(j.t), col0, ends);
-                if (!v0) continue;
-                plot(c, x, y, col0, c.gouraud != 0u ? lerp_rgb(j.g0, j.g1, gi, n) : 0u, cur);
-            } else plot(c, x, y, c.colr, c.gouraud != 0u ? lerp_rgb(j.g0, j.g1, gi, n) : 0u, cur);
-            continue;
+        uint jb = ji * JOB_WORDS;
+        int jx0 = int(JOBS[jb]), jy0 = int(JOBS[jb + 1u]);
+        int jx1 = int(JOBS[jb + 2u]), jy1 = int(JOBS[jb + 3u]);
+        if (y < min(jy0, jy1) || y > max(jy0, jy1) || x < min(jx0, jx1) || x > max(jx0, jx1)) continue;
+        int dx = jx1 - jx0, dy = jy1 - jy0;
+        int adx = abs(dx), ady = abs(dy);
+        int n, i, P = 0, gi = 0;
+        uint w5 = JOBS[jb + 5u];
+        uint uplus = w5 >> 16;
+        bool dda = (uplus & 2u) != 0u;
+        if (dy == 0) {
+            n = adx;
+            if (n > max_n) continue;
+            i = dx >= 0 ? (x - jx0) : (jx0 - x);
+            P = n + 1;
+            gi = i;
+        } else {
+            // Fast zero-division cross-product distance reject (~90% of non-hitting diagonal jobs).
+            int cross = (x - jx0) * dy - (y - jy0) * dx;
+            if (abs(cross) > 2 * (adx + ady)) continue;
+            if (dda) {
+                i = dda_index_xy(jx0, jy0, dx, dy, adx, ady, x, y, n, P, gi);
+                if (i < 0 || n > max_n) continue;
+            } else {
+                i = line_index_xy(jx0, jy0, dx, dy, adx, ady, x, y, n);
+                if (i < 0 || n > max_n) continue;
+                gi = i;
+            }
         }
-        i = line_index(j, x, y, n);
-        if (i < 0 || n > 2048 * N) continue;
-        c = load_cmd(j.cmd);
-        uint col = c.colr;
-        bool vis = true;
+        uint w4 = JOBS[jb + 4u];
+        uint cmd_idx = w4 & 0xFFFFu;
+        Cmd c = load_cmd(cmd_idx);
         if (c.textured != 0u) {
-            if (uint(i) >= STOPS[ji]) continue;
-            int ends = 0;
-            if (is_movie(c)) col = movie_texel(c, j, i, n);
-            else vis = texel(c, job_u(j, i, n), int(j.t), col, ends);
+            if ((c.cmd_mode & 0x80u) == 0u && uint(i) >= STOPS[ji]) continue;
+            uint jt = w4 >> 16;
+            int unum = sx16(w5);
+            uint col;
+            bool vis = true;
+            if (is_movie(c)) {
+                Job j;
+                j.x0 = jx0; j.y0 = jy0; j.x1 = jx1; j.y1 = jy1;
+                j.cmd = cmd_idx; j.t = jt; j.unum = unum; j.uplus = uplus;
+                j.g0 = 0u; j.g1 = 0u; j.tfx = int(JOBS[jb + 7u]);
+                col = movie_texel(c, j, i, dda ? P : n);
+            } else {
+                int u;
+                if (dda) u = tdiv(i * unum, P);
+                else {
+                    int den = n + int(uplus);
+                    u = den != 0 ? tdiv(i * unum, den) : 0;
+                }
+                int ends = 0;
+                vis = texel(c, u, int(jt), col, ends);
+            }
+            if (!vis) continue;
+            uint g = 0u;
+            if (c.gouraud != 0u) {
+                uint w6 = JOBS[jb + 6u];
+                g = lerp_rgb(w6 & 0xFFFFu, w6 >> 16, gi, n);
+            }
+            plot(c, x, y, col, g, cur);
+        } else {
+            uint g = 0u;
+            if (c.gouraud != 0u) {
+                uint w6 = JOBS[jb + 6u];
+                g = lerp_rgb(w6 & 0xFFFFu, w6 >> 16, gi, n);
+            }
+            plot(c, x, y, c.colr, g, cur);
         }
-        if (!vis) continue;
-        uint g = c.gouraud != 0u ? lerp_rgb(j.g0, j.g1, i, n) : 0u;
-        plot(c, x, y, col, g, cur);
     }
     if (cur != orig) FB[idx] = cur;
 }

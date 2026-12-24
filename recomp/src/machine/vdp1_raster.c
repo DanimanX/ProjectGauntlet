@@ -24,11 +24,13 @@ static inline void fb_put(const v1_target_t *d, int x, int y, uint16_t c)
     d->be[i * 2 + 1] = (uint8_t)c;
 }
 
+static inline int target_h(const v1_target_t *d) { return d->fb_h > 0 ? d->fb_h : V1_FB_H; }
+
 void v1_erase(const v1_target_t *dst, int x0, int y0, int x1, int y1, uint16_t value)
 {
-    const int n = dst->scale;
+    const int n = dst->scale, fb_h = target_h(dst);
     if (x1 > V1_FB_W) x1 = V1_FB_W;
-    if (y1 >= V1_FB_H) y1 = V1_FB_H - 1;
+    if (y1 >= fb_h) y1 = fb_h - 1;
     if (x0 >= x1 || y0 > y1) return;
     if (value == 0 && !dst->ne) {
         const size_t stride = (size_t)(V1_FB_W * n) * 2u;
@@ -46,8 +48,8 @@ void v1_erase(const v1_target_t *dst, int x0, int y0, int x1, int y1, uint16_t v
 
 static inline int clip_ok(const v1_target_t *dst, const v1_cmd_t *c, int x, int y)
 {
-    const int n = dst->scale;
-    if (x < 0 || y < 0 || x >= V1_FB_W * n || y >= V1_FB_H * n) return 0;
+    const int n = dst->scale, fb_h = target_h(dst);
+    if (x < 0 || y < 0 || x >= V1_FB_W * n || y >= fb_h * n) return 0;
     if (x > (c->sys_clip_x + 1) * n - 1 || y > (c->sys_clip_y + 1) * n - 1) return 0;
     if (c->cmd_mode & 0x400) {                          /* user clipping */
         int in = x >= c->uclip_x0 * n && x <= (c->uclip_x1 + 1) * n - 1 &&
@@ -190,7 +192,8 @@ static void raster_dda(const v1_target_t *dst, const uint8_t *vram, const v1_cmd
     const int same = (dx < 0) == (dy < 0);             /* corner pixel: (new x, old y) if dx, dy share a sign */
     int px = j->x0, py = j->y0, ends = 0;
     if (n > 2048 * dst->scale) return;
-    const int lim_x = V1_FB_W * dst->scale, lim_y = V1_FB_H * dst->scale;
+    const int fb_h = target_h(dst);
+    const int lim_x = V1_FB_W * dst->scale, lim_y = fb_h * dst->scale;
     if ((j->x0 < 0 && j->x1 < 0) || (j->x0 >= lim_x && j->x1 >= lim_x)) return;
     if ((j->y0 < 0 && j->y1 < 0) || (j->y0 >= lim_y && j->y1 >= lim_y)) return;
 
@@ -208,7 +211,7 @@ static void raster_dda(const v1_target_t *dst, const uint8_t *vram, const v1_cmd
     if (dst->scale == 1 && dst->be && !dst->ne && !(c->cmd_mode & 0x8000) && ((c->cmd_mode & 0x600) != 0x600)) {
         int min_x = 0, min_y = 0;
         int max_x = c->sys_clip_x < (V1_FB_W - 1) ? c->sys_clip_x : (V1_FB_W - 1);
-        int max_y = c->sys_clip_y < (V1_FB_H - 1) ? c->sys_clip_y : (V1_FB_H - 1);
+        int max_y = c->sys_clip_y < (fb_h - 1) ? c->sys_clip_y : (fb_h - 1);
         if (c->cmd_mode & 0x400) {
             if (c->uclip_x0 > min_x) min_x = c->uclip_x0;
             if (c->uclip_y0 > min_y) min_y = c->uclip_y0;
@@ -504,9 +507,10 @@ void v1_raster_job(const v1_target_t *dst, const uint8_t *vram, const v1_cmd_t *
 
     /* Fast path: horizontal 1x textured sprite scanline (supports user-clip-inside, Gouraud, ccalc 0..3). */
     if (dy == 0 && dst->scale == 1 && !(c->cmd_mode & 0x8000) && ((c->cmd_mode & 0x600) != 0x600) && c->textured && dst->be && !dst->ne) {
+        const int fb_h = target_h(dst);
         int min_x = 0, min_y = 0;
         int max_x = c->sys_clip_x < (V1_FB_W - 1) ? c->sys_clip_x : (V1_FB_W - 1);
-        int max_y = c->sys_clip_y < (V1_FB_H - 1) ? c->sys_clip_y : (V1_FB_H - 1);
+        int max_y = c->sys_clip_y < (fb_h - 1) ? c->sys_clip_y : (fb_h - 1);
         if (c->cmd_mode & 0x400) {
             if (c->uclip_x0 > min_x) min_x = c->uclip_x0;
             if (c->uclip_y0 > min_y) min_y = c->uclip_y0;
@@ -673,7 +677,27 @@ int v1_cmd_jobs(const v1_cmd_t *c, uint16_t cmd_index, int scale, v1_job_t *out,
     }
     case V1K_QUAD: {
         int xs[4], ys[4];
-        for (int i = 0; i < 4; i++) { xs[i] = c->x[i] * N + h; ys[i] = c->y[i] * N + h; }
+        const int axis_std = (c->y[0] == c->y[1] && c->y[2] == c->y[3] && c->x[0] == c->x[3] && c->x[1] == c->x[2]);
+        const int axis_rot = (c->x[0] == c->x[1] && c->x[2] == c->x[3] && c->y[0] == c->y[3] && c->y[1] == c->y[2]);
+        int x_min = c->x[0], x_max = c->x[0], y_min = c->y[0], y_max = c->y[0];
+        if (N > 1 && (axis_std || axis_rot)) {
+            for (int i = 1; i < 4; i++) {
+                if (c->x[i] < x_min) x_min = c->x[i];
+                if (c->x[i] > x_max) x_max = c->x[i];
+                if (c->y[i] < y_min) y_min = c->y[i];
+                if (c->y[i] > y_max) y_max = c->y[i];
+            }
+        }
+        if (N > 1 && (axis_std || axis_rot) && x_min < x_max && y_min < y_max) {
+            /* Axis-aligned quad (e.g. HUD clear polygon, UI boxes): span the full [min*N .. (max+1)*N-1]
+             * subpixel box so it meets V1K_RECT and VE_ERASE seamlessly with no 1-subpixel border gap. */
+            for (int i = 0; i < 4; i++) {
+                xs[i] = (c->x[i] == x_min) ? (c->x[i] * N) : ((c->x[i] + 1) * N - 1);
+                ys[i] = (c->y[i] == y_min) ? (c->y[i] * N) : ((c->y[i] + 1) * N - 1);
+            }
+        } else {
+            for (int i = 0; i < 4; i++) { xs[i] = c->x[i] * N + h; ys[i] = c->y[i] * N + h; }
+        }
         /* edges: left A->D (0->3), right B->C (1->2), n + 1 lines */
         const int l = vmax(abs(xs[3] - xs[0]), abs(ys[3] - ys[0]));
         const int r = vmax(abs(xs[2] - xs[1]), abs(ys[2] - ys[1]));
@@ -1007,7 +1031,7 @@ static inline void raster_dda_line_1x(uint8_t *fb, const uint8_t *vram, const v1
 void v1_draw_cmd_1x(uint8_t *fb_be, const uint8_t *vram, const v1_cmd_t *c, int band_y0, int band_y1)
 {
     if (band_y0 < 0) band_y0 = 0;
-    if (band_y1 >= V1_FB_H) band_y1 = V1_FB_H - 1;
+    if (band_y1 >= V1_FB_H_MAX) band_y1 = V1_FB_H_MAX - 1;
     if (band_y0 > band_y1) return;
 
     /* Fallback for rare modes (MSB-only, user-clip-outside, lines) using v1_cmd_jobs + band clip. */
@@ -1032,7 +1056,7 @@ void v1_draw_cmd_1x(uint8_t *fb_be, const uint8_t *vram, const v1_cmd_t *c, int 
             jobs = (jobs == stack_jobs) ? (v1_job_t *)malloc((size_t)cap * sizeof *jobs)
                                         : (v1_job_t *)realloc(jobs, (size_t)cap * sizeof *jobs);
         }
-        const v1_target_t t = { fb_be, NULL, 1 };
+        const v1_target_t t = { fb_be, NULL, 1, band_y1 + 1 };
         for (int i = 0; i < n; i++) v1_raster_job(&t, vram, &cc_tmp, &jobs[i]);
         if (jobs != stack_jobs) free(jobs);
         return;

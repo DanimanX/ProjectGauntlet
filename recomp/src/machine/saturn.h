@@ -302,6 +302,8 @@ void vdp1_reg_write(saturn_t *s, uint32_t off, uint16_t v);
 void vdp1_vblank_in(saturn_t *s);
 void vdp1_vblank_out(saturn_t *s);
 void vdp1_draw(saturn_t *s);
+const uint8_t *vdp1_fb_ptr(const saturn_t *s, int which, int *is_die);
+void vdp1_clear_ext(void);
 
 void vdp2_reset(saturn_t *s);
 uint16_t vdp2_reg_read(saturn_t *s, uint32_t off);

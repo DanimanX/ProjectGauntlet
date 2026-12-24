@@ -63,7 +63,9 @@ private:
 
     SDL_GPUDevice* dev_ = nullptr;
     int scale_ = 1;
+    int fb_h_ = V1_FB_H;
     bool fmv_smooth_ = true;
+    bool ensure_fb_height(SDL_GPUCommandBuffer* cb, int need_h);
     SDL_GPUComputePipeline *p_prep_ = nullptr, *p_raster_ = nullptr, *p_erase_ = nullptr,
                            *p_cpufb_ = nullptr, *p_compose_ = nullptr, *p_xbr_ = nullptr, *p_crt_ = nullptr;
     Buf fb_[2], vram1_, cmds_, jobs_, stops_, tiles_, tilejobs_, px_, v2vram_, cram_, regs_;
@@ -77,6 +79,13 @@ private:
     // per-frame CPU staging
     std::vector<v1_job_t> jobs_cpu_, scratch_;
     std::vector<uint32_t> tiles_cpu_, tilejobs_cpu_, counts_;
-    struct DrawInfo { uint32_t job_first, job_count, tile_first, tile_count; };
+    struct RectFill { int32_t x0, y0, x1, y1; uint32_t value; };
+    struct DrawInfo {
+        uint32_t job_first, job_count, tile_first, tile_count;
+        uint32_t fill_first, fill_count;
+        bool need_prep;
+        int fb_h;
+    };
+    std::vector<RectFill> fills_cpu_;
     std::vector<DrawInfo> draws_;
 };

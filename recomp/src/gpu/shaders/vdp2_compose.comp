@@ -1,14 +1,13 @@
 #version 450
 // FireHearth recomp: VDP2 at scale N, a port of src/machine/vdp2.c (the reference).
 //
-// One thread per output pixel (X, Y). The Saturn pixel is (X / N, Y / N): registers, line
-// tables, windows and the back screen work on it, so at N = 1 this is the reference
-// renderer. Scroll and rotation layers sample their planes at the sub-pixel position
-// (X / N, Y / N as fractions), which is what makes zoomed and rotated layers sharper at
-// N > 1; the sprite layer reads the VDP1 framebuffer drawn at N.
+// Workgroup is 64x1: all 64 threads share the exact same Y (line_y, fy). Thread 0 loads
+// and precomputes all scanline-invariant VDP2 registers, NBG configs/scroll/LSTA, RBG0
+// rotation matrix & line terms, windows, back/line color, color offsets and sprite tables
+// into shared memory once per 64 pixels (~64x fewer SSBO/VRAM loads and 64-bit multiplies).
 //
 // 64-bit products (rotation) are done on uvec2 pairs: shaderInt64 is optional in Vulkan.
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 64, local_size_y = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Vram { uint VRAM[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Cram { uint CRAM[]; };
@@ -17,7 +16,7 @@ layout(std430, set = 0, binding = 3) readonly buffer Fb1 { uint FB1[]; };     //
 layout(set = 1, binding = 0, rgba8) uniform writeonly image2D OUT;
 layout(std140, set = 2, binding = 0) uniform P {
     int width, height, scale, disp_width;
-    int eight, fmv_smooth, dd_interlace, pad1;
+    int eight, fmv_smooth, dd_interlace, vdp1_die;
 };
 
 const int L_NBG0 = 0, L_NBG1 = 1, L_NBG2 = 2, L_NBG3 = 3, L_RBG0 = 4, L_SPR = 5;
@@ -34,25 +33,23 @@ uint REG(uint off) {
     return (i & 1u) != 0u ? (w >> 16) : (w & 0xFFFFu);
 }
 uint vbyte(uint a) { a &= 0x7FFFFu; return (VRAM[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu; }
-uint vram16(uint a) { a &= 0x7FFFEu; return vbyte(a) << 8 | vbyte(a + 1u); }
-uint vram32(uint a) { return vram16(a) << 16 | vram16(a + 2u); }
+uint vram16(uint a) {
+    a &= 0x7FFFEu;
+    uint w = VRAM[a >> 2];
+    uint h = (a & 2u) != 0u ? (w >> 16) : (w & 0xFFFFu);
+    return ((h & 0xFFu) << 8) | (h >> 8);
+}
+uint vram32(uint a) {
+    a &= 0x7FFFEu;
+    if ((a & 2u) == 0u) {
+        uint w = VRAM[a >> 2];
+        return ((w & 0xFFu) << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | (w >> 24);
+    }
+    return vram16(a) << 16 | vram16(a + 2u);
+}
 uint cbyte(uint a) { a &= 0xFFFu; return (CRAM[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu; }
 
 uint rgb555(uint c) { return (c & 31u) << 19 | ((c >> 5) & 31u) << 11 | ((c >> 10) & 31u) << 3; }
-
-uint cram_color(uint idx, out uint msb) {
-    uint mode = (REG(0x0Eu) >> 12) & 3u;
-    if (mode == 2u) {
-        uint a = (idx & 0x3FFu) * 4u;
-        uint c = cbyte(a) << 24 | cbyte(a + 1u) << 16 | cbyte(a + 2u) << 8 | cbyte(a + 3u);
-        msb = c >> 31;
-        return (c & 0xFFu) << 16 | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
-    }
-    uint a = (idx & (mode == 1u ? 0x7FFu : 0x3FFu)) * 2u;
-    uint c = cbyte(a) << 8 | cbyte(a + 1u);
-    msb = c >> 15;
-    return rgb555(c);
-}
 
 // ------------------------------------------------------------------ 64-bit
 
@@ -68,7 +65,6 @@ uvec2 mul64(uvec2 a, uvec2 b) {
 uvec2 sar64(uvec2 a, int s) {           // 0 < s < 32
     return uvec2((a.x >> s) | (a.y << (32 - s)), uint(int(a.y) >> s));
 }
-uvec2 shl64(uvec2 a, int s) { return uvec2(a.x << s, (a.y << s) | (a.x >> (32 - s))); }
 bool neg(uvec2 a) { return int(a.y) < 0; }
 // a * f / N for a sub-pixel fraction f (0 <= f < N, N <= 8): truncated toward zero.
 uvec2 frac64(uvec2 a, int f) {
@@ -82,50 +78,86 @@ uvec2 frac64(uvec2 a, int f) {
     return s ? neg64(out64) : out64;
 }
 
-// ----------------------------------------------------------------- windows
-
-bool window_masked(int layer, int x, int y) {
-    const uint wctl_off[6] = uint[6](0xD0u, 0xD0u, 0xD2u, 0xD2u, 0xD4u, 0xD6u);
-    const int shift[6] = int[6](0, 8, 0, 8, 0, 0);
-    uint w = (REG(wctl_off[layer]) >> shift[layer]) & 0xFFu;
-    bool en0 = (w & 0x02u) != 0u, en1 = (w & 0x08u) != 0u;
-    if (!en0 && !en1) return false;
-    bool res[2];
-    int n = 0;
-    for (int i = 0; i < 2; i++) {
-        bool en = i == 1 ? en1 : en0;
-        if (!en) continue;
-        bool area_out = i == 1 ? (w & 0x04u) != 0u : (w & 0x01u) != 0u;
-        uint o = uint(i) * 8u;
-        int sx = int(REG(0xC0u + o) & 0x3FFu), sy = int(REG(0xC2u + o) & 0x1FFu);
-        int ex = int(REG(0xC4u + o) & 0x3FFu), ey = int(REG(0xC6u + o) & 0x1FFu);
-        uint lwta = REG(0xD8u + uint(i) * 4u) << 16 | REG(0xDAu + uint(i) * 4u);
-        if ((lwta & 0x80000000u) != 0u) {
-            uint a = ((lwta & 0x7FFFFu) * 2u) + uint(y) * 4u;
-            sx = int(vram16(a) & 0x3FFu);
-            ex = int(vram16(a + 2u) & 0x3FFu);
-        }
-        if (disp_width <= 352) { sx >>= 1; ex >>= 1; }
-        bool inside = x >= sx && x <= ex && y >= sy && y <= ey;
-        res[n++] = area_out ? !inside : inside;
-    }
-    bool logic_and = (w & 0x80u) != 0u;
-    bool m = res[0];
-    for (int i = 1; i < n; i++) m = logic_and ? (m && res[i]) : (m || res[i]);
-    return m;
-}
-
-// ----------------------------------------------------------------- pixels
+// ------------------------------------------------------------ shared line state
 
 struct Px { uint rgb, prio, cc, ratio, shadow, msb; };
 
 struct Cfg {
     int layer, enabled, bitmap, colors, charsize, pn1word, cnsm, splt, spcn, sp_prio, sp_cc;
     int plsz, mapofs, caos, prio, transparent_off, bmsz, bmpal, bm_sprio, bm_scc;
+    int sfprmd, sfccmd;
     uint map[4];
 };
 
-void plane_maps(inout Cfg c, uint ab, uint cd, bool rbg) {
+shared bool  s_disp_on;
+shared uint  s_cram_mode;
+shared uint  s_ccctl, s_lnclen;
+shared uint  s_back, s_lncl;
+shared bool  s_any_co;
+shared bool  s_co_en[7];
+shared ivec3 s_co_rgb[7];
+shared int   s_lratio[5];
+
+// Windows (per-line coordinates resolved once!)
+shared uint  s_wctl[6];
+shared int   s_win_sx[2], s_win_ex[2];
+shared bool  s_win_yin[2];
+
+// NBG0..3
+shared bool  s_nbg_on[4];
+shared Cfg   s_nbg_cfg[4];
+shared int   s_nbg_sx[4], s_nbg_sy[4], s_nbg_dx[4];
+
+// RBG0
+shared bool  s_rbg_on;
+shared Cfg   s_rbg_cfg;
+shared uvec2 s_rbg_xsp, s_rbg_ysp, s_rbg_dxp, s_rbg_dyp, s_rbg_xp, s_rbg_yp;
+shared uvec2 s_rbg_dxp_f[8], s_rbg_dyp_f[8];
+shared uvec2 s_rbg_kx, s_rbg_ky;
+shared bool  s_rbg_k_var;       // true only when coefficient table varies across X (dkax != 0)
+shared bool  s_rbg_k_word1;
+shared uint  s_rbg_k_mode, s_rbg_k_base;
+shared uvec2 s_rbg_ka_line, s_rbg_dkax;
+
+// Sprites
+shared int   s_spr_type, s_spr_clmd, s_spr_ccen, s_spr_cccs, s_spr_ccn;
+shared uint  s_spr_caos;
+shared uint  s_spr_prio[8], s_spr_ratio[8];
+
+uint cram_color(uint idx, out uint msb) {
+    if (s_cram_mode == 2u) {
+        uint w = CRAM[idx & 0x3FFu];
+        uint c = ((w & 0xFFu) << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | (w >> 24);
+        msb = c >> 31;
+        return (c & 0xFFu) << 16 | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+    }
+    uint i = idx & (s_cram_mode == 1u ? 0x7FFu : 0x3FFu);
+    uint w = CRAM[i >> 1];
+    uint h = (i & 1u) != 0u ? (w >> 16) : (w & 0xFFFFu);
+    uint c = ((h & 0xFFu) << 8) | (h >> 8);
+    msb = c >> 15;
+    return rgb555(c);
+}
+
+bool window_masked(int layer, int x) {
+    uint w = s_wctl[layer];
+    bool en0 = (w & 0x02u) != 0u, en1 = (w & 0x08u) != 0u;
+    if (!en0 && !en1) return false;
+    bool res[2];
+    int n = 0;
+    if (en0) {
+        bool inside = s_win_yin[0] && x >= s_win_sx[0] && x <= s_win_ex[0];
+        res[n++] = (w & 0x01u) != 0u ? !inside : inside;
+    }
+    if (en1) {
+        bool inside = s_win_yin[1] && x >= s_win_sx[1] && x <= s_win_ex[1];
+        res[n++] = (w & 0x04u) != 0u ? !inside : inside;
+    }
+    if (n == 1) return res[0];
+    return (w & 0x80u) != 0u ? (res[0] && res[1]) : (res[0] || res[1]);
+}
+
+void plane_maps(inout Cfg c, uint ab, uint cd) {
     uint page = c.pn1word != 0 ? (c.charsize != 0 ? 0x800u : 0x2000u) : (c.charsize != 0 ? 0x1000u : 0x4000u);
     uint mp[4] = uint[4](ab & 0x3Fu, (ab >> 8) & 0x3Fu, cd & 0x3Fu, (cd >> 8) & 0x3Fu);
     for (int i = 0; i < 4; i++) {
@@ -136,36 +168,274 @@ void plane_maps(inout Cfg c, uint ab, uint cd, bool rbg) {
     }
 }
 
-Cfg nbg_config(int n) {
-    Cfg c;
-    c.layer = n; c.bitmap = 0; c.bmsz = 0; c.colors = 0; c.charsize = 0;
+int fx26(uint a) { return int(vram32(a) << 6) >> 6; }
+int s14(uint v) { return int(v << 18) >> 18; }
+
+void load_line_state() {
+    s_disp_on = (REG(0x00u) & 0x8000u) != 0u;
+    if (!s_disp_on) return;
+
     uint bgon = REG(0x20u);
-    c.enabled = int((bgon >> n) & 1u);
-    c.transparent_off = int((bgon >> (8 + n)) & 1u);
+    s_cram_mode = (REG(0x0Eu) >> 12) & 3u;
+    s_ccctl = REG(0xECu);
+    s_lnclen = REG(0xE8u);
+
+    // Back screen & line color screen
+    uint bkta_hi = REG(0xACu);
+    uint bkta = ((bkta_hi << 16 | REG(0xAEu)) & 0x7FFFFu) * 2u;
+    s_back = rgb555(vram16((bkta_hi & 0x8000u) != 0u ? bkta + uint(line_y) * 2u : bkta));
+    s_lncl = 0u;
+    if ((s_lnclen & 0x3Fu) != 0u) {
+        uint lcta_reg = (REG(0xA8u) << 16) | REG(0xAAu);
+        uint lcta = (lcta_reg & 0x7FFFFu) * 2u;
+        uint lc_entry = vram16((lcta_reg & 0x80000000u) != 0u ? lcta + uint(line_y) * 2u : lcta);
+        uint lc_msb;
+        s_lncl = cram_color(lc_entry & 0x7FFu, lc_msb);
+    }
+
+    // Color offsets
+    const int co_bit[7] = int[7](0, 1, 2, 3, 4, 6, 5);
+    uint co_en_reg = REG(0x110u), co_sel_reg = REG(0x112u);
+    ivec3 coa = ivec3(int(REG(0x114u) << 23) >> 23, int(REG(0x116u) << 23) >> 23, int(REG(0x118u) << 23) >> 23);
+    ivec3 cob = ivec3(int(REG(0x11Au) << 23) >> 23, int(REG(0x11Cu) << 23) >> 23, int(REG(0x11Eu) << 23) >> 23);
+    bool any_co = false;
+    for (int l = 0; l < 7; l++) {
+        bool en = ((co_en_reg >> co_bit[l]) & 1u) != 0u;
+        ivec3 rgb = ((co_sel_reg >> co_bit[l]) & 1u) != 0u ? cob : coa;
+        if (en && rgb == ivec3(0)) en = false;
+        s_co_en[l] = en;
+        s_co_rgb[l] = rgb;
+        any_co = any_co || en;
+    }
+    s_any_co = any_co;
+
+    // Layer CC ratios
+    uint ccra = REG(0x108u), ccrb = REG(0x10Au), ccrc = REG(0x10Cu);
+    s_lratio[0] = int(ccra & 0x1Fu);
+    s_lratio[1] = int((ccra >> 8) & 0x1Fu);
+    s_lratio[2] = int(ccrb & 0x1Fu);
+    s_lratio[3] = int((ccrb >> 8) & 0x1Fu);
+    s_lratio[4] = int(ccrc & 0x1Fu);
+
+    // Windows
+    uint wctla = REG(0xD0u), wctlb = REG(0xD2u), wctlc = REG(0xD4u), wctld = REG(0xD6u);
+    s_wctl[0] = wctla & 0xFFu;
+    s_wctl[1] = (wctla >> 8) & 0xFFu;
+    s_wctl[2] = wctlb & 0xFFu;
+    s_wctl[3] = (wctlb >> 8) & 0xFFu;
+    s_wctl[4] = wctlc & 0xFFu;
+    s_wctl[5] = wctld & 0xFFu;
+    uint any_w = s_wctl[0] | s_wctl[1] | s_wctl[2] | s_wctl[3] | s_wctl[4] | s_wctl[5];
+    if ((any_w & 0x0Au) != 0u) {
+        for (int i = 0; i < 2; i++) {
+            uint o = uint(i) * 8u;
+            int sx = int(REG(0xC0u + o) & 0x3FFu), sy = int(REG(0xC2u + o) & 0x1FFu);
+            int ex = int(REG(0xC4u + o) & 0x3FFu), ey = int(REG(0xC6u + o) & 0x1FFu);
+            uint lwta = REG(0xD8u + uint(i) * 4u) << 16 | REG(0xDAu + uint(i) * 4u);
+            if ((lwta & 0x80000000u) != 0u) {
+                uint a = ((lwta & 0x7FFFFu) * 2u) + uint(line_y) * 4u;
+                sx = int(vram16(a) & 0x3FFu);
+                ex = int(vram16(a + 2u) & 0x3FFu);
+            }
+            if (disp_width <= 352) { sx >>= 1; ex >>= 1; }
+            s_win_sx[i] = sx; s_win_ex[i] = ex;
+            s_win_yin[i] = line_y >= sy && line_y <= ey;
+        }
+    }
+
+    // NBG0..3
     uint chctla = REG(0x28u), chctlb = REG(0x2Au);
-    if (n == 0) { c.colors = int((chctla >> 4) & 7u); c.bitmap = int((chctla >> 1) & 1u); c.bmsz = int((chctla >> 2) & 3u); c.charsize = int(chctla & 1u); }
-    else if (n == 1) { c.colors = int((chctla >> 12) & 3u); c.bitmap = int((chctla >> 9) & 1u); c.bmsz = int((chctla >> 10) & 3u); c.charsize = int((chctla >> 8) & 1u); }
-    else if (n == 2) { c.colors = int((chctlb >> 1) & 1u); c.charsize = int(chctlb & 1u); }
-    else { c.colors = int((chctlb >> 5) & 1u); c.charsize = int((chctlb >> 4) & 1u); }
-    uint pncn = REG(0x30u + 2u * uint(n));
-    c.pn1word = int((pncn >> 15) & 1u); c.cnsm = int((pncn >> 14) & 1u);
-    c.sp_prio = int((pncn >> 9) & 1u); c.sp_cc = int((pncn >> 8) & 1u);
-    c.splt = int((pncn >> 5) & 7u); c.spcn = int(pncn & 0x1Fu);
-    c.plsz = int((REG(0x3Au) >> (2 * n)) & 3u);
-    c.mapofs = int((REG(0x3Cu) >> (4 * n)) & 7u);
-    c.caos = int((REG(0xE4u) >> (4 * n)) & 7u);
-    c.prio = int(((n < 2 ? REG(0xF8u) : REG(0xFAu)) >> ((n & 1) * 8)) & 7u);
-    uint bmpn = n < 2 ? REG(0x2Cu) : REG(0x2Eu);
-    bmpn = bmpn >> ((n & 1) * 8);
-    c.bmpal = int(bmpn & 7u); c.bm_sprio = int((bmpn >> 5) & 1u); c.bm_scc = int((bmpn >> 4) & 1u);
-    plane_maps(c, REG(0x40u + 4u * uint(n)), REG(0x42u + 4u * uint(n)), false);
-    return c;
+    uint plsz_reg = REG(0x3Au), mapofs_reg = REG(0x3Cu), caos_reg = REG(0xE4u);
+    uint prina = REG(0xF8u), prinb = REG(0xFAu);
+    uint sfprmd_reg = REG(0xEAu), sfccmd_reg = REG(0xEEu);
+    uint bmpna = REG(0x2Cu), bmpnb = REG(0x2Eu);
+    uint scrctl_reg = REG(0x9Au);
+    for (int n = 0; n < 4; n++) {
+        if (((bgon >> n) & 1u) == 0u) { s_nbg_on[n] = false; continue; }
+        int prio = int(((n < 2 ? prina : prinb) >> ((n & 1) * 8)) & 7u);
+        if (prio == 0) { s_nbg_on[n] = false; continue; }
+        s_nbg_on[n] = true;
+        Cfg c;
+        c.layer = n; c.enabled = 1; c.bitmap = 0; c.bmsz = 0; c.colors = 0; c.charsize = 0;
+        c.transparent_off = int((bgon >> (8 + n)) & 1u);
+        if (n == 0) { c.colors = int((chctla >> 4) & 7u); c.bitmap = int((chctla >> 1) & 1u); c.bmsz = int((chctla >> 2) & 3u); c.charsize = int(chctla & 1u); }
+        else if (n == 1) { c.colors = int((chctla >> 12) & 3u); c.bitmap = int((chctla >> 9) & 1u); c.bmsz = int((chctla >> 10) & 3u); c.charsize = int((chctla >> 8) & 1u); }
+        else if (n == 2) { c.colors = int((chctlb >> 1) & 1u); c.charsize = int(chctlb & 1u); }
+        else { c.colors = int((chctlb >> 5) & 1u); c.charsize = int((chctlb >> 4) & 1u); }
+        uint pncn = REG(0x30u + 2u * uint(n));
+        c.pn1word = int((pncn >> 15) & 1u); c.cnsm = int((pncn >> 14) & 1u);
+        c.sp_prio = int((pncn >> 9) & 1u); c.sp_cc = int((pncn >> 8) & 1u);
+        c.splt = int((pncn >> 5) & 7u); c.spcn = int(pncn & 0x1Fu);
+        c.plsz = int((plsz_reg >> (2 * n)) & 3u);
+        c.mapofs = int((mapofs_reg >> (4 * n)) & 7u);
+        c.caos = int((caos_reg >> (4 * n)) & 7u);
+        c.prio = prio;
+        uint bmpn = (n < 2 ? bmpna : bmpnb) >> ((n & 1) * 8);
+        c.bmpal = int(bmpn & 7u); c.bm_sprio = int((bmpn >> 5) & 1u); c.bm_scc = int((bmpn >> 4) & 1u);
+        c.sfprmd = int((sfprmd_reg >> (2 * n)) & 3u);
+        c.sfccmd = int((sfccmd_reg >> (2 * n)) & 3u);
+        plane_maps(c, REG(0x40u + 4u * uint(n)), REG(0x42u + 4u * uint(n)));
+        s_nbg_cfg[n] = c;
+
+        int sx, sy, dx = 0x10000, dy = 0x10000;
+        bool liney = false;
+        if (n < 2) {
+            uint base = n == 1 ? 0x80u : 0x70u;
+            sx = int((REG(base) & 0x7FFu) << 16 | (REG(base + 2u) & 0xFF00u));
+            sy = int((REG(base + 4u) & 0x7FFu) << 16 | (REG(base + 6u) & 0xFF00u));
+            dx = int((REG(base + 8u) & 7u) << 16 | (REG(base + 10u) & 0xFF00u));
+            dy = int((REG(base + 12u) & 7u) << 16 | (REG(base + 14u) & 0xFF00u));
+            if (dx == 0) dx = 0x10000;
+            if (dy == 0) dy = 0x10000;
+            uint scrctl = scrctl_reg >> (n * 8);
+            if ((scrctl & 0x0Eu) != 0u) {
+                uint lsta = ((REG(0xA0u + uint(n) * 4u) << 16 | REG(0xA2u + uint(n) * 4u)) & 0x7FFFEu) * 2u;
+                int interval = 1 << int((scrctl >> 4) & 3u);
+                uint entry = 0u;
+                if ((scrctl & 2u) != 0u) entry++;
+                if ((scrctl & 4u) != 0u) entry++;
+                if ((scrctl & 8u) != 0u) entry++;
+                uint a = lsta + uint(line_y / interval) * entry * 4u;
+                if ((scrctl & 2u) != 0u) { sx += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; }
+                if ((scrctl & 4u) != 0u) { sy += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; liney = true; }
+                if ((scrctl & 8u) != 0u) { dx = int(((vram32(a) >> 8) & 0x7FFu) << 8); if (dx == 0) dx = 0x10000; }
+            }
+            if (!liney) sy += line_y * dy + (fy * dy) / N;
+        } else {
+            uint base = n == 2 ? 0x90u : 0x94u;
+            sx = int((REG(base) & 0x7FFu) << 16);
+            sy = int(((REG(base + 2u) & 0x7FFu) + uint(line_y)) << 16) + (fy * 0x10000) / N;
+        }
+        s_nbg_sx[n] = sx; s_nbg_sy[n] = sy; s_nbg_dx[n] = dx;
+    }
+
+    // RBG0
+    int rprio = int(REG(0xFCu) & 7u);
+    if ((bgon & 0x10u) == 0u || rprio == 0) {
+        s_rbg_on = false;
+    } else {
+        uint rpta = ((REG(0xBCu) << 16 | REG(0xBEu)) & 0x7FFFEu) * 2u;
+        uvec2 kx = i64(fx26(rpta + 0x4Cu)), ky = i64(fx26(rpta + 0x50u));
+        uint ktctl = REG(0xB4u);
+        bool k_en = (ktctl & 1u) != 0u;
+        bool k_word1 = (ktctl & 2u) != 0u;
+        uint k_mode = (ktctl >> 2) & 3u;
+        uint k_base = (REG(0xB6u) & 7u) << 17;
+        bool line_transparent = false;
+        s_rbg_k_var = false;
+        if (k_en) {
+            uvec2 ka_base = uvec2(vram32(rpta + 0x54u), 0u);
+            uvec2 dkast = i64(int(vram32(rpta + 0x58u)));
+            uvec2 dkax = i64(int(vram32(rpta + 0x5Cu)));
+            uvec2 ka_line = add64(ka_base, mul64(dkast, i64(line_y)));
+            if (dkax == uvec2(0u)) {
+                uint idx = (ka_line.x >> 16 | (ka_line.y << 16)) & 0xFFFFu;
+                if (k_word1) {
+                    uint cw = vram16(k_base + ((idx * 2u) & 0x3FFFEu));
+                    if ((cw & 0x8000u) != 0u) line_transparent = true;
+                    else {
+                        uvec2 kv = i64((int(cw << 17) >> 17) << 6);
+                        if (k_mode == 0u) { kx = kv; ky = kv; }
+                        else if (k_mode == 1u) kx = kv;
+                        else if (k_mode == 2u) ky = kv;
+                    }
+                } else {
+                    uint cd = vram32(k_base + ((idx * 4u) & 0x3FFFCu));
+                    if ((cd & 0x80000000u) != 0u) line_transparent = true;
+                    else {
+                        uvec2 kv = i64(int(cd << 8) >> 8);
+                        if (k_mode == 0u) { kx = kv; ky = kv; }
+                        else if (k_mode == 1u) kx = kv;
+                        else if (k_mode == 2u) ky = kv;
+                    }
+                }
+            } else {
+                s_rbg_k_var = true;
+                s_rbg_k_word1 = k_word1;
+                s_rbg_k_mode = k_mode;
+                s_rbg_k_base = k_base;
+                s_rbg_ka_line = ka_line;
+                s_rbg_dkax = dkax;
+            }
+        }
+        if (line_transparent) {
+            s_rbg_on = false;
+        } else {
+            s_rbg_on = true;
+            uvec2 Xst = i64(int(vram32(rpta))), Yst = i64(int(vram32(rpta + 4u))), Zst = i64(int(vram32(rpta + 8u)));
+            uvec2 dXst = i64(int(vram32(rpta + 0x0Cu))), dYst = i64(int(vram32(rpta + 0x10u)));
+            uvec2 dX = i64(int(vram32(rpta + 0x14u))), dY = i64(int(vram32(rpta + 0x18u)));
+            uvec2 A = i64(fx26(rpta + 0x1Cu)), B = i64(fx26(rpta + 0x20u)), C = i64(fx26(rpta + 0x24u));
+            uvec2 D = i64(fx26(rpta + 0x28u)), E = i64(fx26(rpta + 0x2Cu)), F = i64(fx26(rpta + 0x30u));
+            int Px_ = s14(vram16(rpta + 0x34u)), Py_ = s14(vram16(rpta + 0x36u)), Pz_ = s14(vram16(rpta + 0x38u));
+            int Cx = s14(vram16(rpta + 0x3Cu)), Cy = s14(vram16(rpta + 0x3Eu)), Cz = s14(vram16(rpta + 0x40u));
+            uvec2 Mx = i64(int(vram32(rpta + 0x44u))), My = i64(int(vram32(rpta + 0x48u)));
+
+            uvec2 yy = i64(line_y);
+            uvec2 lx = add64(add64(Xst, mul64(dXst, yy)), frac64(dXst, fy));
+            uvec2 ly = add64(add64(Yst, mul64(dYst, yy)), frac64(dYst, fy));
+            uvec2 tx = sub64(lx, i64(Px_ << 16)), ty = sub64(ly, i64(Py_ << 16)), tz = sub64(Zst, i64(Pz_ << 16));
+            s_rbg_xsp = sar64(add64(add64(mul64(A, tx), mul64(B, ty)), mul64(C, tz)), 16);
+            s_rbg_ysp = sar64(add64(add64(mul64(D, tx), mul64(E, ty)), mul64(F, tz)), 16);
+            s_rbg_dxp = sar64(add64(mul64(A, dX), mul64(B, dY)), 16);
+            s_rbg_dyp = sar64(add64(mul64(D, dX), mul64(E, dY)), 16);
+            uvec2 ox = i64((Px_ - Cx) << 16), oy = i64((Py_ - Cy) << 16), oz = i64((Pz_ - Cz) << 16);
+            s_rbg_xp = add64(add64(sar64(add64(add64(mul64(A, ox), mul64(B, oy)), mul64(C, oz)), 16), i64(Cx << 16)), Mx);
+            s_rbg_yp = add64(add64(sar64(add64(add64(mul64(D, ox), mul64(E, oy)), mul64(F, oz)), 16), i64(Cy << 16)), My);
+            if (!s_rbg_k_var) {
+                if (kx == uvec2(0u)) kx = uvec2(0x10000u, 0u);
+                if (ky == uvec2(0u)) ky = uvec2(0x10000u, 0u);
+            }
+            s_rbg_kx = kx; s_rbg_ky = ky;
+            for (int f = 0; f < N; f++) {
+                s_rbg_dxp_f[f] = frac64(s_rbg_dxp, f);
+                s_rbg_dyp_f[f] = frac64(s_rbg_dyp, f);
+            }
+
+            Cfg c;
+            c.layer = 4; c.enabled = 1;
+            c.colors = int((chctlb >> 12) & 7u); c.bitmap = int((chctlb >> 9) & 1u);
+            c.bmsz = int((chctlb >> 10) & 1u); c.charsize = int((chctlb >> 8) & 1u);
+            uint pncr = REG(0x38u);
+            c.pn1word = int((pncr >> 15) & 1u); c.cnsm = int((pncr >> 14) & 1u);
+            c.sp_prio = int((pncr >> 9) & 1u); c.sp_cc = int((pncr >> 8) & 1u);
+            c.splt = int((pncr >> 5) & 7u); c.spcn = int(pncr & 0x1Fu);
+            c.plsz = int((plsz_reg >> 8) & 3u);
+            c.mapofs = int(REG(0x3Eu) & 7u);
+            c.caos = int(REG(0xE6u) & 7u);
+            c.prio = rprio;
+            c.transparent_off = int((bgon >> 12) & 1u);
+            c.bmpal = 0; c.bm_sprio = 0; c.bm_scc = 0;
+            c.sfprmd = int((sfprmd_reg >> 8) & 3u);
+            c.sfccmd = int((sfccmd_reg >> 8) & 3u);
+            plane_maps(c, REG(0x50u), REG(0x52u));
+            s_rbg_cfg = c;
+        }
+    }
+
+    // Sprites
+    uint spctl = REG(0xE0u);
+    s_spr_type = int(spctl & 0xFu);
+    s_spr_clmd = int((spctl >> 5) & 1u);
+    s_spr_caos = (REG(0xE6u) >> 4) & 7u;
+    s_spr_ccen = int((s_ccctl >> 6) & 1u);
+    s_spr_cccs = int((spctl >> 12) & 3u);
+    s_spr_ccn = int((spctl >> 8) & 7u);
+    for (int i = 0; i < 4; i++) {
+        uint prw = REG(0xF0u + uint(i) * 2u);
+        s_spr_prio[i * 2]     = prw & 7u;
+        s_spr_prio[i * 2 + 1] = (prw >> 8) & 7u;
+        uint rtw = REG(0x100u + uint(i) * 2u);
+        s_spr_ratio[i * 2]     = rtw & 0x1Fu;
+        s_spr_ratio[i * 2 + 1] = (rtw >> 8) & 0x1Fu;
+    }
 }
+
+// ----------------------------------------------------------------- pixels
 
 const int kDotBits[5] = int[5](4, 8, 16, 16, 32);
 
-bool finish_dot(Cfg c, uint dot, uint pal_idx_base, bool bitmap_layer, out Px o) {
-    // pal_idx_base: palette number already positioned for colors 0/1
+bool finish_dot(Cfg c, uint dot, uint pal_idx_base, out Px o) {
     uint msb = 0u;
     o = Px(0u, 0u, 0u, 0u, 0u, 0u);
     uint caos = uint(c.caos) << 8;
@@ -184,15 +454,16 @@ bool nbg_cell_dot(Cfg c, uint px, uint py, out Px o) {
     px &= 2u * plane_w - 1u;
     py &= 2u * plane_h - 1u;
     int plane = int((py >= plane_h ? 2u : 0u) + (px >= plane_w ? 1u : 0u));
-    uint x = px % plane_w, y = py % plane_h;
-    int page = int((y / 512u) * uint(pages_w) + x / 512u);
+    uint x = px & (plane_w - 1u), y = py & (plane_h - 1u);
+    int page = int((y >> 9) * uint(pages_w) + (x >> 9));
     x &= 511u; y &= 511u;
-    int cpp = c.charsize != 0 ? 32 : 64;
-    int csz = c.charsize != 0 ? 16 : 8;
-    uint cx = x / uint(csz), cy = y / uint(csz);
-    uint pn_size = c.pn1word != 0 ? 2u : 4u;
-    uint page_bytes = uint(cpp * cpp) * pn_size;
-    uint pa = c.map[plane] + uint(page) * page_bytes + (cy * uint(cpp) + cx) * pn_size;
+    int cshift = c.charsize != 0 ? 4 : 3;
+    uint cmask = c.charsize != 0 ? 15u : 7u;
+    int cpp_shift = c.charsize != 0 ? 5 : 6;
+    uint cx = x >> cshift, cy = y >> cshift;
+    uint pn_shift = c.pn1word != 0 ? 1u : 2u;
+    uint page_bytes = 1u << (cpp_shift * 2 + int(pn_shift));
+    uint pa = c.map[plane] + uint(page) * page_bytes + (((cy << cpp_shift) + cx) << pn_shift);
     uint charnum, pal;
     int hf, vf, sprio, scc;
     if (c.pn1word == 0) {
@@ -216,28 +487,26 @@ bool nbg_cell_dot(Cfg c, uint px, uint py, out Px o) {
         }
         sprio = c.sp_prio; scc = c.sp_cc;
     }
-    int dx = int(x % uint(csz)), dy = int(y % uint(csz));
-    if (hf != 0) dx = csz - 1 - dx;
-    if (vf != 0) dy = csz - 1 - dy;
+    int dx = int(x & cmask), dy = int(y & cmask);
+    if (hf != 0) dx = int(cmask) - dx;
+    if (vf != 0) dy = int(cmask) - dy;
     int bits = kDotBits[c.colors > 4 ? 4 : c.colors];
-    uint cell_bytes = 8u * 8u * uint(bits) / 8u;
-    uint ca = charnum * 0x20u;
-    if (csz == 16) ca += uint((dy >= 8 ? 2 : 0) + (dx >= 8 ? 1 : 0)) * cell_bytes;
+    uint cell_bytes = uint(bits) << 3;
+    uint ca = charnum << 5;
+    if (c.charsize != 0) ca += uint((dy >= 8 ? 2 : 0) + (dx >= 8 ? 1 : 0)) * cell_bytes;
     dx &= 7; dy &= 7;
-    uint dot_index = uint(dy * 8 + dx);
+    uint dot_index = uint((dy << 3) | dx);
     uint dot;
-    if (bits == 4) { uint b = vbyte(ca + dot_index / 2u); dot = (dx & 1) != 0 ? (b & 0xFu) : (b >> 4); }
+    if (bits == 4) { uint b = vbyte(ca + (dot_index >> 1)); dot = (dx & 1) != 0 ? (b & 0xFu) : (b >> 4); }
     else if (bits == 8) dot = vbyte(ca + dot_index);
-    else if (bits == 16) dot = vram16(ca + dot_index * 2u);
-    else dot = vram32(ca + dot_index * 4u);
+    else if (bits == 16) dot = vram16(ca + (dot_index << 1));
+    else dot = vram32(ca + (dot_index << 2));
     uint base = c.colors == 0 ? (pal << 4) : ((pal & 0x70u) << 4);
-    if (!finish_dot(c, dot, base, false, o)) return false;
-    int sfprmd = int((REG(0xEAu) >> (2 * c.layer)) & 3u);
+    if (!finish_dot(c, dot, base, o)) return false;
     int prio = c.prio;
-    if (sfprmd == 1) prio = (prio & ~1) | sprio;
+    if (c.sfprmd == 1) prio = (prio & ~1) | sprio;
     o.prio = uint(prio);
-    int sfccmd = int((REG(0xEEu) >> (2 * c.layer)) & 3u);
-    o.cc = uint(sfccmd == 1 ? scc : sfccmd == 3 ? int(o.msb) : 1);
+    o.cc = uint(c.sfccmd == 1 ? scc : c.sfccmd == 3 ? int(o.msb) : 1);
     return true;
 }
 
@@ -248,27 +517,23 @@ uint bitmap_raw(Cfg c, uint px, uint py) {
     uint base = uint(c.mapofs) * 0x20000u;
     int bits = kDotBits[c.colors > 4 ? 4 : c.colors];
     uint i = py * w + px;
-    if (bits == 4) { uint b = vbyte(base + i / 2u); return (px & 1u) != 0u ? (b & 0xFu) : (b >> 4); }
+    if (bits == 4) { uint b = vbyte(base + (i >> 1)); return (px & 1u) != 0u ? (b & 0xFu) : (b >> 4); }
     if (bits == 8) return vbyte(base + i);
-    if (bits == 16) return vram16(base + i * 2u);
-    return vram32(base + i * 4u);
+    if (bits == 16) return vram16(base + (i << 1));
+    return vram32(base + (i << 2));
 }
 
 bool nbg_bitmap_dot(Cfg c, uint px, uint py, out Px o) {
     uint dot = bitmap_raw(c, px, py);
     uint pal = uint(c.bmpal) << 4;
-    if (!finish_dot(c, dot, pal << 4, true, o)) return false;
-    int sfprmd = int((REG(0xEAu) >> (2 * c.layer)) & 3u);
+    if (!finish_dot(c, dot, pal << 4, o)) return false;
     int prio = c.prio;
-    if (sfprmd == 1) prio = (prio & ~1) | c.bm_sprio;
+    if (c.sfprmd == 1) prio = (prio & ~1) | c.bm_sprio;
     o.prio = uint(prio);
-    int sfccmd = int((REG(0xEEu) >> (2 * c.layer)) & 3u);
-    o.cc = uint(sfccmd == 1 ? c.bm_scc : sfccmd == 3 ? int(o.msb) : 1);
+    o.cc = uint(c.sfccmd == 1 ? c.bm_scc : c.sfccmd == 3 ? int(o.msb) : 1);
     return true;
 }
 
-// Smooth sampling of a direct-colour bitmap (the movie layers) between Saturn pixels:
-// Catmull-Rom over the 4x4 neighbourhood, used at N > 1 with fmv_smooth. pos is 16.16.
 vec3 bitmap_rgb(Cfg c, uint px, uint py) {
     uint d = bitmap_raw(c, px, py), msb;
     uint rgb;
@@ -282,7 +547,6 @@ vec4 cr_weights(float t) {
     return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 uint bitmap_smooth(Cfg c, int sx16, int sy16) {
-    // sample centre convention: Saturn pixel p covers [p, p+1); its colour sits at p + 0.5
     float fxp = float(sx16) / 65536.0 - 0.5, fyp = float(sy16) / 65536.0 - 0.5;
     float bx = floor(fxp), by = floor(fyp);
     vec4 wx = cr_weights(fxp - bx), wy = cr_weights(fyp - by);
@@ -298,62 +562,29 @@ uint bitmap_smooth(Cfg c, int sx16, int sy16) {
 
 bool nbg_dot(int n, int x, out Px o) {
     o = Px(0u, 0u, 0u, 0u, 0u, 0u);
-    Cfg c = nbg_config(n);
-    if (c.enabled == 0 || c.prio == 0) return false;
-    int y = line_y;
-    int sx, sy, dx = 0x10000, dy = 0x10000;
-    bool liney = false;
-    if (n < 2) {
-        uint base = n == 1 ? 0x80u : 0x70u;
-        sx = int((REG(base) & 0x7FFu) << 16 | (REG(base + 2u) & 0xFF00u));
-        sy = int((REG(base + 4u) & 0x7FFu) << 16 | (REG(base + 6u) & 0xFF00u));
-        dx = int((REG(base + 8u) & 7u) << 16 | (REG(base + 10u) & 0xFF00u));
-        dy = int((REG(base + 12u) & 7u) << 16 | (REG(base + 14u) & 0xFF00u));
-        if (dx == 0) dx = 0x10000;
-        if (dy == 0) dy = 0x10000;
-        uint scrctl = REG(0x9Au) >> (n * 8);
-        if ((scrctl & 0x0Eu) != 0u) {
-            uint lsta = ((REG(0xA0u + uint(n) * 4u) << 16 | REG(0xA2u + uint(n) * 4u)) & 0x7FFFEu) * 2u;
-            int interval = 1 << int((scrctl >> 4) & 3u);
-            uint entry = 0u;
-            if ((scrctl & 2u) != 0u) entry++;
-            if ((scrctl & 4u) != 0u) entry++;
-            if ((scrctl & 8u) != 0u) entry++;
-            uint a = lsta + uint(y / interval) * entry * 4u;
-            if ((scrctl & 2u) != 0u) { sx += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; }
-            if ((scrctl & 4u) != 0u) { sy += int(((vram32(a) >> 8) & 0x7FFFFu) << 8); a += 4u; liney = true; }
-            if ((scrctl & 8u) != 0u) { dx = int(((vram32(a) >> 8) & 0x7FFu) << 8); if (dx == 0) dx = 0x10000; }
-        }
-        if (!liney) sy += y * dy + (fy * dy) / N;
-    } else {
-        uint base = n == 2 ? 0x90u : 0x94u;
-        sx = int((REG(base) & 0x7FFu) << 16);
-        sy = int(((REG(base + 2u) & 0x7FFu) + uint(y)) << 16) + (fy * 0x10000) / N;
-    }
-    int pos = sx + x * dx + (fx * dx) / N;
+    if (!s_nbg_on[n]) return false;
+    if (window_masked(n, x)) return false;
+    Cfg c = s_nbg_cfg[n];
+    int dx = s_nbg_dx[n];
+    int sy = s_nbg_sy[n];
+    int pos = s_nbg_sx[n] + x * dx + (fx * dx) / N;
     uint px = uint(pos) >> 16, py = uint(sy) >> 16;
     bool ok;
     if (c.bitmap != 0 && n < 2) {
         ok = nbg_bitmap_dot(c, px, py, o);
         if (ok && fmv_smooth != 0 && N > 1 && c.colors >= 3) o.rgb = bitmap_smooth(c, pos, sy);
     } else ok = nbg_cell_dot(c, px, py, o);
-    if (!ok) return false;
-    if (window_masked(n, x, y)) return false;
-    return true;
+    return ok;
 }
 
 bool sprite_dot(int x, int X, int Y, out Px o) {
     o = Px(0u, 0u, 0u, 0u, 0u, 0u);
-    int y = line_y;
-    int src_y = dd_interlace != 0 ? (y >> 1) : y;
-    if (src_y >= 256) return false;
-    uint spctl = REG(0xE0u);
-    int type = int(spctl & 0xFu), clmd = int((spctl >> 5) & 1u);
-    uint caos = (REG(0xE6u) >> 4) & 7u;
-    int ccen = int((REG(0xECu) >> 6) & 1u);
-    int cccs = int((spctl >> 12) & 3u), ccn = int((spctl >> 8) & 7u);
+    bool half_y = (dd_interlace != 0 && vdp1_die == 0);
+    int src_y = half_y ? (line_y >> 1) : line_y;
+    int max_h = vdp1_die != 0 ? 512 : 256;
+    if (src_y >= max_h) return false;
     uint pitch = uint(512 * N);
-    int fb_Y = dd_interlace != 0 ? (Y >> 1) : Y;
+    int fb_Y = half_y ? (Y >> 1) : Y;
     int fb_X = (eight == 0 && width > 512) ? (X >> 1) : X;
     uint pix, word = 0u;
     if (eight != 0) {
@@ -361,15 +592,15 @@ bool sprite_dot(int x, int X, int Y, out Px o) {
         pix = (fb_X & 1) != 0 ? (w & 0xFFu) : ((w >> 8) & 0xFFu);
     } else { word = FB1[uint(fb_Y) * pitch + uint(fb_X)]; pix = word & 0xFFFFu; }
     if (pix == 0u) return false;
-    if (window_masked(L_SPR, x, y)) return false;
+    if (window_masked(L_SPR, x)) return false;
     int pr = 0, cc = 0;
-    if (eight == 0 && clmd != 0 && (pix & 0x8000u) != 0u) {
+    if (eight == 0 && s_spr_clmd != 0 && (pix & 0x8000u) != 0u) {
         o.rgb = rgb555(pix); o.msb = 1u;
-        if ((word & 0x2000000u) != 0u)          // filtered movie pixel: 3 more bits per channel
+        if ((word & 0x2000000u) != 0u)
             o.rgb |= ((word >> 16) & 7u) << 16 | ((word >> 19) & 7u) << 8 | ((word >> 22) & 7u);
     } else {
         uint sd = 0u, dc;
-        switch (type) {
+        switch (s_spr_type) {
         case 0: pr = int((pix >> 14) & 3u); cc = int((pix >> 11) & 7u); dc = pix & 0x7FFu; break;
         case 1: pr = int((pix >> 13) & 7u); cc = int((pix >> 11) & 3u); dc = pix & 0x7FFu; break;
         case 2: sd = pix >> 15; pr = int((pix >> 14) & 1u); cc = int((pix >> 11) & 7u); dc = pix & 0x7FFu; break;
@@ -390,118 +621,68 @@ bool sprite_dot(int x, int X, int Y, out Px o) {
         if (sd != 0u && (dc == 0x7FEu || dc == 0x3FEu || dc == 0x1FEu)) o.shadow = 1u;
         if (dc == 0u && o.shadow == 0u) return false;
         uint msb;
-        o.rgb = cram_color(dc + (caos << 8), msb);
+        o.rgb = cram_color(dc + (s_spr_caos << 8), msb);
         o.msb = msb;
     }
-    o.prio = (REG(0xF0u + uint(pr >> 1) * 2u) >> ((pr & 1) * 8)) & 7u;
+    o.prio = s_spr_prio[pr];
     if (o.prio == 0u) return false;
-    o.ratio = (REG(0x100u + uint(cc >> 1) * 2u) >> ((cc & 1) * 8)) & 0x1Fu;
+    o.ratio = s_spr_ratio[cc];
     bool cc_ok;
-    if (cccs == 0) cc_ok = int(o.prio) <= ccn;
-    else if (cccs == 1) cc_ok = int(o.prio) == ccn;
-    else if (cccs == 2) cc_ok = int(o.prio) >= ccn;
+    if (s_spr_cccs == 0) cc_ok = int(o.prio) <= s_spr_ccn;
+    else if (s_spr_cccs == 1) cc_ok = int(o.prio) == s_spr_ccn;
+    else if (s_spr_cccs == 2) cc_ok = int(o.prio) >= s_spr_ccn;
     else cc_ok = o.msb != 0u;
-    o.cc = (ccen != 0 && cc_ok) ? 1u : 0u;
+    o.cc = (s_spr_ccen != 0 && cc_ok) ? 1u : 0u;
     return true;
 }
 
-int fx26(uint a) { return int(vram32(a) << 6) >> 6; }
-int s14(uint v) { return int(v << 18) >> 18; }
-
 bool rbg0_dot(int x, out Px o) {
     o = Px(0u, 0u, 0u, 0u, 0u, 0u);
-    if ((REG(0x20u) & 0x10u) == 0u) return false;
-    int prio = int(REG(0xFCu) & 7u);
-    if (prio == 0) return false;
-    int y = line_y;
-    uint rpta = ((REG(0xBCu) << 16 | REG(0xBEu)) & 0x7FFFEu) * 2u;
-    uvec2 Xst = i64(int(vram32(rpta))), Yst = i64(int(vram32(rpta + 4u))), Zst = i64(int(vram32(rpta + 8u)));
-    uvec2 dXst = i64(int(vram32(rpta + 0x0Cu))), dYst = i64(int(vram32(rpta + 0x10u)));
-    uvec2 dX = i64(int(vram32(rpta + 0x14u))), dY = i64(int(vram32(rpta + 0x18u)));
-    uvec2 A = i64(fx26(rpta + 0x1Cu)), B = i64(fx26(rpta + 0x20u)), C = i64(fx26(rpta + 0x24u));
-    uvec2 D = i64(fx26(rpta + 0x28u)), E = i64(fx26(rpta + 0x2Cu)), F = i64(fx26(rpta + 0x30u));
-    int Px_ = s14(vram16(rpta + 0x34u)), Py_ = s14(vram16(rpta + 0x36u)), Pz_ = s14(vram16(rpta + 0x38u));
-    int Cx = s14(vram16(rpta + 0x3Cu)), Cy = s14(vram16(rpta + 0x3Eu)), Cz = s14(vram16(rpta + 0x40u));
-    uvec2 Mx = i64(int(vram32(rpta + 0x44u))), My = i64(int(vram32(rpta + 0x48u)));
-    uvec2 kx = i64(fx26(rpta + 0x4Cu)), ky = i64(fx26(rpta + 0x50u));
-    Cfg c;
-    c.layer = 4; c.enabled = 1;
-    uint chctlb = REG(0x2Au);
-    c.colors = int((chctlb >> 12) & 7u); c.bitmap = int((chctlb >> 9) & 1u); c.bmsz = int((chctlb >> 10) & 1u); c.charsize = int((chctlb >> 8) & 1u);
-    uint pncr = REG(0x38u);
-    c.pn1word = int((pncr >> 15) & 1u); c.cnsm = int((pncr >> 14) & 1u); c.sp_prio = int((pncr >> 9) & 1u); c.sp_cc = int((pncr >> 8) & 1u);
-    c.splt = int((pncr >> 5) & 7u); c.spcn = int(pncr & 0x1Fu);
-    c.plsz = int((REG(0x3Au) >> 8) & 3u);
-    c.mapofs = int(REG(0x3Eu) & 7u);
-    c.caos = int(REG(0xE6u) & 7u);
-    c.prio = prio;
-    c.transparent_off = int((REG(0x20u) >> 12) & 1u);
-    c.bmpal = 0; c.bm_sprio = 0; c.bm_scc = 0;
-    plane_maps(c, REG(0x50u), REG(0x52u), true);
-    // Coefficient table (KTCTL bit 0 = enable, bit 1 = 1-word mode)
-    uint ktctl = REG(0xB4u);
-    if ((ktctl & 1u) != 0u) {
-        bool k_word1 = (ktctl & 2u) != 0u;
-        uint k_mode = (ktctl >> 2) & 3u;
-        uint k_base = (REG(0xB6u) & 7u) << 17;
-        uvec2 ka = add64(add64(uvec2(vram32(rpta + 0x54u), 0u), mul64(i64(int(vram32(rpta + 0x58u))), i64(y))),
-                         mul64(i64(int(vram32(rpta + 0x5Cu))), i64(x)));
+    if (!s_rbg_on) return false;
+    if (window_masked(L_RBG0, x)) return false;
+    uvec2 kx = s_rbg_kx, ky = s_rbg_ky;
+    if (s_rbg_k_var) {
+        uvec2 ka = add64(s_rbg_ka_line, mul64(s_rbg_dkax, i64(x)));
         uint idx = (ka.x >> 16 | (ka.y << 16)) & 0xFFFFu;
-        if (k_word1) {
-            uint cw = vram16(k_base + ((idx * 2u) & 0x3FFFEu));
+        if (s_rbg_k_word1) {
+            uint cw = vram16(s_rbg_k_base + ((idx * 2u) & 0x3FFFEu));
             if ((cw & 0x8000u) != 0u) return false;
             uvec2 kv = i64((int(cw << 17) >> 17) << 6);
-            if (k_mode == 0u) { kx = kv; ky = kv; }
-            else if (k_mode == 1u) kx = kv;
-            else if (k_mode == 2u) ky = kv;
+            if (s_rbg_k_mode == 0u) { kx = kv; ky = kv; }
+            else if (s_rbg_k_mode == 1u) kx = kv;
+            else if (s_rbg_k_mode == 2u) ky = kv;
         } else {
-            uint cd = vram32(k_base + ((idx * 4u) & 0x3FFFCu));
+            uint cd = vram32(s_rbg_k_base + ((idx * 4u) & 0x3FFFCu));
             if ((cd & 0x80000000u) != 0u) return false;
             uvec2 kv = i64(int(cd << 8) >> 8);
-            if (k_mode == 0u) { kx = kv; ky = kv; }
-            else if (k_mode == 1u) kx = kv;
-            else if (k_mode == 2u) ky = kv;
+            if (s_rbg_k_mode == 0u) { kx = kv; ky = kv; }
+            else if (s_rbg_k_mode == 1u) kx = kv;
+            else if (s_rbg_k_mode == 2u) ky = kv;
         }
+        if (kx == uvec2(0u)) kx = uvec2(0x10000u, 0u);
+        if (ky == uvec2(0u)) ky = uvec2(0x10000u, 0u);
     }
-    // line terms (with the sub-line fraction at N > 1)
-    uvec2 yy = i64(y);
-    uvec2 lx = add64(add64(Xst, mul64(dXst, yy)), frac64(dXst, fy));
-    uvec2 ly = add64(add64(Yst, mul64(dYst, yy)), frac64(dYst, fy));
-    uvec2 tx = sub64(lx, i64(Px_ << 16)), ty = sub64(ly, i64(Py_ << 16)), tz = sub64(Zst, i64(Pz_ << 16));
-    uvec2 xsp = sar64(add64(add64(mul64(A, tx), mul64(B, ty)), mul64(C, tz)), 16);
-    uvec2 ysp = sar64(add64(add64(mul64(D, tx), mul64(E, ty)), mul64(F, tz)), 16);
-    uvec2 dxp = sar64(add64(mul64(A, dX), mul64(B, dY)), 16), dyp = sar64(add64(mul64(D, dX), mul64(E, dY)), 16);
-    uvec2 ox = i64((Px_ - Cx) << 16), oy = i64((Py_ - Cy) << 16), oz = i64((Pz_ - Cz) << 16);
-    uvec2 xp = add64(add64(sar64(add64(add64(mul64(A, ox), mul64(B, oy)), mul64(C, oz)), 16), i64(Cx << 16)), Mx);
-    uvec2 yp = add64(add64(sar64(add64(add64(mul64(D, ox), mul64(E, oy)), mul64(F, oz)), 16), i64(Cy << 16)), My);
-    if (kx == uvec2(0u)) kx = uvec2(0x10000u, 0u);
-    if (ky == uvec2(0u)) ky = uvec2(0x10000u, 0u);
     uvec2 xx = i64(x);
-    uvec2 Xv = add64(sar64(mul64(kx, add64(add64(xsp, mul64(dxp, xx)), frac64(dxp, fx))), 16), xp);
-    uvec2 Yv = add64(sar64(mul64(ky, add64(add64(ysp, mul64(dyp, xx)), frac64(dyp, fx))), 16), yp);
+    uvec2 Xv = add64(sar64(mul64(kx, add64(add64(s_rbg_xsp, mul64(s_rbg_dxp, xx)), s_rbg_dxp_f[fx])), 16), s_rbg_xp);
+    uvec2 Yv = add64(sar64(mul64(ky, add64(add64(s_rbg_ysp, mul64(s_rbg_dyp, xx)), s_rbg_dyp_f[fx])), 16), s_rbg_yp);
     uint px = sar64(Xv, 16).x, py = sar64(Yv, 16).x;
-    bool ok = c.bitmap != 0 ? nbg_bitmap_dot(c, px, py, o) : nbg_cell_dot(c, px, py, o);
-    if (!ok || window_masked(L_RBG0, x, y)) return false;
-    return true;
+    Cfg c = s_rbg_cfg;
+    return c.bitmap != 0 ? nbg_bitmap_dot(c, px, py, o) : nbg_cell_dot(c, px, py, o);
 }
 
 // ----------------------------------------------------------------- compose
 
 uint color_offset(int layer, uint rgb) {
-    const int bit[7] = int[7](0, 1, 2, 3, 4, 6, 5);
-    uint en = REG(0x110u), sel = REG(0x112u);
-    if (((en >> bit[layer]) & 1u) == 0u) return rgb;
-    bool b = ((sel >> bit[layer]) & 1u) != 0u;
-    int orr = int(REG(b ? 0x11Au : 0x114u) << 23) >> 23;
-    int og = int(REG(b ? 0x11Cu : 0x116u) << 23) >> 23;
-    int ob = int(REG(b ? 0x11Eu : 0x118u) << 23) >> 23;
-    int R = clamp(int((rgb >> 16) & 0xFFu) + orr, 0, 255);
-    int G = clamp(int((rgb >> 8) & 0xFFu) + og, 0, 255);
-    int Bc = clamp(int(rgb & 0xFFu) + ob, 0, 255);
-    return uint(R) << 16 | uint(G) << 8 | uint(Bc);
+    if (!s_co_en[layer]) return rgb;
+    ivec3 co = s_co_rgb[layer];
+    int R = clamp(int((rgb >> 16) & 0xFFu) + co.r, 0, 255);
+    int G = clamp(int((rgb >> 8) & 0xFFu) + co.g, 0, 255);
+    int B = clamp(int(rgb & 0xFFu) + co.b, 0, 255);
+    return uint(R) << 16 | uint(G) << 8 | uint(B);
 }
 
 uint blend(uint top, uint under, int ratio, bool add) {
+    if (!add && ratio == 0) return top;
     uint o = 0u;
     for (int sh = 0; sh <= 16; sh += 8) {
         int a = int((top >> sh) & 0xFFu), b = int((under >> sh) & 0xFFu), c;
@@ -512,31 +693,26 @@ uint blend(uint top, uint under, int ratio, bool add) {
     return o;
 }
 
-int layer_ratio(int layer) {
-    if (layer == L_NBG0) return int(REG(0x108u) & 0x1Fu);
-    if (layer == L_NBG1) return int((REG(0x108u) >> 8) & 0x1Fu);
-    if (layer == L_NBG2) return int(REG(0x10Au) & 0x1Fu);
-    if (layer == L_NBG3) return int((REG(0x10Au) >> 8) & 0x1Fu);
-    if (layer == L_RBG0) return int(REG(0x10Cu) & 0x1Fu);
-    return 0;
-}
-
 void main() {
     N = scale;
     int X = int(gl_GlobalInvocationID.x), Y = int(gl_GlobalInvocationID.y);
+    line_y = Y / N;
+    fy = Y % N;
+    if (gl_LocalInvocationID.x == 0u) load_line_state();
+    barrier();
+
     if (X >= width * N || Y >= height * N) return;
     int x = X / N;
-    line_y = Y / N; fx = X % N; fy = Y % N;
+    fx = X % N;
+
     uint res = 0u;
-    if ((REG(0x00u) & 0x8000u) != 0u) {
+    if (s_disp_on) {
         Px lay[6];
         bool have[6];
-        for (int n = 0; n < 4; n++) have[n] = nbg_dot(n, x, lay[n]);
-        have[L_RBG0] = rbg0_dot(x, lay[L_RBG0]);
         have[L_SPR] = sprite_dot(x, X, Y, lay[L_SPR]);
-        uint bkta = ((REG(0xACu) << 16 | REG(0xAEu)) & 0x7FFFFu) * 2u;
-        uint back = rgb555(vram16((REG(0xACu) & 0x8000u) != 0u ? bkta + uint(line_y) * 2u : bkta));
-        uint ccctl = REG(0xECu);
+        have[L_RBG0] = rbg0_dot(x, lay[L_RBG0]);
+        for (int n = 0; n < 4; n++) have[n] = nbg_dot(n, x, lay[n]);
+
         const int cc_bit[6] = int[6](0, 1, 2, 3, 4, 6);
         const int order[6] = int[6](L_SPR, L_RBG0, L_NBG0, L_NBG1, L_NBG2, L_NBG3);
         int top = -1, second = -1;
@@ -549,27 +725,22 @@ void main() {
             if (lay[l].prio > tp) { second = top; sp = tp; top = l; tp = lay[l].prio; }
             else if (lay[l].prio > sp) { second = l; sp = lay[l].prio; }
         }
-        if (top < 0) res = color_offset(6, back);
+        if (top < 0) res = s_any_co ? color_offset(6, s_back) : s_back;
         else {
             uint col = lay[top].rgb;
-            uint lnclen = REG(0xE8u);
-            bool cc_en = top == L_SPR ? lay[top].cc != 0u : (((ccctl >> cc_bit[top]) & 1u) != 0u && lay[top].cc != 0u);
+            bool cc_en = top == L_SPR ? lay[top].cc != 0u : (((s_ccctl >> cc_bit[top]) & 1u) != 0u && lay[top].cc != 0u);
             if (cc_en) {
-                int ratio = top == L_SPR ? int(lay[top].ratio) : layer_ratio(top);
+                int ratio = top == L_SPR ? int(lay[top].ratio) : s_lratio[top];
                 uint under;
-                if (((lnclen >> uint(top)) & 1u) != 0u) {
-                    uint lcta_reg = (REG(0xA8u) << 16) | REG(0xAAu);
-                    uint lcta = (lcta_reg & 0x7FFFFu) * 2u;
-                    uint lc_entry = vram16((lcta_reg & 0x80000000u) != 0u ? lcta + uint(line_y) * 2u : lcta);
-                    uint lc_msb;
-                    under = cram_color(lc_entry & 0x7FFu, lc_msb);
+                if (((s_lnclen >> uint(top)) & 1u) != 0u) {
+                    under = s_lncl;
                 } else if (second >= 0) {
-                    under = color_offset(second, lay[second].rgb);
+                    under = s_any_co ? color_offset(second, lay[second].rgb) : lay[second].rgb;
                 } else {
-                    under = color_offset(6, back);
+                    under = s_any_co ? color_offset(6, s_back) : s_back;
                 }
-                col = blend(color_offset(top, col), under, ratio, ((ccctl >> 8) & 1u) != 0u);
-            } else col = color_offset(top, col);
+                col = blend(s_any_co ? color_offset(top, col) : col, under, ratio, ((s_ccctl >> 8) & 1u) != 0u);
+            } else if (s_any_co) col = color_offset(top, col);
             if (shadow && top != L_SPR) col = (col >> 1) & 0x7F7F7Fu;
             res = col;
         }
