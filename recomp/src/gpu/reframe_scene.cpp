@@ -84,6 +84,7 @@ void ReFrameScene::extract(const video_log_t* log, int screen_w, int screen_h,
         }
     }
 
+    if (tex_pack) tex_pack->begin_frame();
     const float inv_w = 1.0f / (float)screen_w;
     const float inv_h = 1.0f / (float)screen_h;
 
@@ -123,8 +124,9 @@ void ReFrameScene::extract(const video_log_t* log, int screen_w, int screen_h,
             if (maxx <= 0.0f || minx >= 1.0f || maxy <= 0.0f || miny >= 1.0f) continue;
             const float bw = maxx - minx, bh = maxy - miny;
             if (bw < 1e-4f || bh < 1e-4f) continue;
-            // Skip full-screen untextured clear quads
-            if (!cmd.textured && !cmd.gouraud && bw > 0.95f && bh > 0.95f) continue;
+            // Skip full-screen / wide-banner untextured or title fade quads so they don't cast fake sky shadows
+            if (!cmd.textured && !cmd.gouraud && bw > 0.65f) continue;
+            if (cmd.kind == V1K_RECT && bw > 0.72f && bh < 0.24f) continue;
 
             // Resolve PBR material & optional HD PBR atlas texture
             PbrMaterial mat;
@@ -195,21 +197,29 @@ void ReFrameScene::extract(const video_log_t* log, int screen_w, int screen_h,
             if (mat.emissive_strength >= 0.8f || mat.surface == RF_SURF_ENERGY || mat.surface == RF_SURF_EXPLOSION)
                 flags |= RF_FLAG_EMISSIVE;
 
-            // Detect HUD / UI elements (small sprites hugging the top/bottom status strip)
-            const bool is_hud_strip = (cmd.kind == V1K_RECT) && (miny < 0.095f || maxy > 0.905f) &&
-                                      (bh < 0.085f) && !(flags & RF_FLAG_HALF_TRANS);
+            // Detect HUD / UI elements (Thunder Force V top bar + top-left weapon hexes)
+            const bool is_hud_strip = (cmd.kind == V1K_RECT) &&
+                                      ((miny < 0.14f && bh < 0.13f) || (maxx < 0.27f && maxy < 0.34f) || (miny > 0.89f && bh < 0.10f)) &&
+                                      !(flags & RF_FLAG_HALF_TRANS);
             if (is_hud_strip || mat.surface == RF_SURF_UI) {
                 flags |= RF_FLAG_UI;
                 p.z_depth = 0.02f;
             }
 
-            if (entry && entry->atlas_w > 0 && entry->atlas_h > 0) {
+            if (entry && entry->atlas_w > 0 && entry->atlas_h > 0 && tex_pack) {
                 flags |= RF_FLAG_HAS_ATLAS;
-                const float inv_atlas = 1.0f / (float)PbrAtlas::kSize;
-                p.atlas_u0 = (float)entry->atlas_x * inv_atlas;
-                p.atlas_v0 = (float)entry->atlas_y * inv_atlas;
-                p.atlas_du = (float)entry->atlas_w * inv_atlas;
-                p.atlas_dv = (float)entry->atlas_h * inv_atlas;
+                const float inv_atlas = 1.0f / (float)tex_pack->atlas().dim;
+                float u0 = (float)entry->atlas_x * inv_atlas;
+                float v0 = (float)entry->atlas_y * inv_atlas;
+                float du = (float)entry->atlas_w * inv_atlas;
+                float dv = (float)entry->atlas_h * inv_atlas;
+                // Honor Saturn VDP1 hflip / vflip so replaced HD textures match sprite facing!
+                if (cmd.hflip) { u0 += du; du = -du; }
+                if (cmd.vflip) { v0 += dv; dv = -dv; }
+                p.atlas_u0 = u0;
+                p.atlas_v0 = v0;
+                p.atlas_du = du;
+                p.atlas_dv = dv;
             }
             p.flags = flags;
             prims_.push_back(p);

@@ -1,85 +1,175 @@
 #version 450
-// ProjectGauntlet Re:Frame — Wide Anamorphic Emissive Bloom, Exposure & ACES Filmic Tonemapping.
+#extension GL_GOOGLE_include_directive : require
+// ProjectGauntlet Re:Frame — Full-Resolution (1080p / 2K / 4K) Joint-Bilateral RT/PT Composite,
+// Full-Res Cook-Torrance Direct PBR, Controlled Anamorphic Bloom & ACES Filmic Tonemap.
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RAD_IN;
-layout(set = 0, binding = 1, rgba16f) uniform readonly image2D GBUF_EMIS;
-layout(set = 0, binding = 2, rgba8)   uniform readonly image2D SRC_ORIG;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RT_DENOISED; // adaptive rt_w x rt_h
+layout(set = 0, binding = 1, rgba8)   uniform readonly image2D GBUF_ALBEDO; // full_w x full_h
+layout(set = 0, binding = 2, rgba8)   uniform readonly image2D GBUF_NORMAL; // full_w x full_h
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;   // full_w x full_h
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D GBUF_EMIS;   // full_w x full_h
+layout(set = 0, binding = 5, rgba8)   uniform readonly image2D SRC_ORIG;    // src_w x src_h
 
 layout(set = 1, binding = 0, rgba8)   uniform writeonly image2D FINAL_OUT;
 
 layout(std140, set = 2, binding = 0) uniform Params {
-    int width, height, compare_split, pad0;
-    float bloom_strength, exposure, pad1, pad2;
+    int width, height, rt_w, rt_h;
+    int src_w, src_h, compare_split, render_mode;
+    float bloom_strength, exposure, pad0, pad1;
+    vec4 sun_dir_rad;
+    vec4 sun_color_int;
+    vec4 sky_color;
+    vec4 ground_color;
 };
 
+// Minimal shared helpers (no PRIMS buffer needed here)
+const float RF_PI = 3.14159265359;
+vec3 srgb_to_lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+
+vec3 eval_pbr(vec3 N, vec3 V, vec3 L, vec3 albedo, float roughness, float metallic) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+    float a = max(roughness * roughness, 0.0025);
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / (RF_PI * denom * denom + 1e-6);
+    float k = (roughness + 1.0); k = (k * k) * 0.125;
+    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
+    vec3 spec = (D * G * F) / (4.0 * NdotV * NdotL + 1e-4);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / RF_PI + spec) * NdotL;
+}
+
 vec3 aces_tonemap(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-vec3 sample_bloom_tap(ivec2 p) {
+// Joint-bilateral upsampling of adaptive-res RT/PT lighting onto full 1080p/2K/4K pixels
+vec4 upsample_rt(vec2 uv, float c_z, vec3 c_n) {
+    vec2 rp = uv * vec2(float(rt_w), float(rt_h)) - 0.5;
+    ivec2 i0 = clamp(ivec2(floor(rp)), ivec2(0), ivec2(rt_w - 1, rt_h - 1));
+    ivec2 i1 = min(i0 + 1, ivec2(rt_w - 1, rt_h - 1));
+    vec2 f = clamp(fract(rp), vec2(0.0), vec2(1.0));
+
+    ivec2 pts[4] = ivec2[4](i0, ivec2(i1.x, i0.y), ivec2(i0.x, i1.y), i1);
+    float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int k = 0; k < 4; k++) {
+        vec2 quv = (vec2(pts[k]) + 0.5) / vec2(float(rt_w), float(rt_h));
+        ivec2 qf = clamp(ivec2(quv * vec2(float(width), float(height))), ivec2(0), ivec2(width - 1, height - 1));
+        vec4 qm = imageLoad(GBUF_META, qf);
+        vec3 qn = normalize(imageLoad(GBUF_NORMAL, qf).xyz * 2.0 - 1.0);
+        float wz = exp(-abs(c_z - qm.x) * 28.0);
+        float wn = pow(max(dot(c_n, qn), 0.0), 6.0);
+        float w = bw[k] * wz * wn + 1e-4;
+        acc += imageLoad(RT_DENOISED, pts[k]) * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
+vec3 sample_emis_bloom(ivec2 p) {
     ivec2 c = clamp(p, ivec2(0), ivec2(width - 1, height - 1));
-    vec3 r = imageLoad(RAD_IN, c).rgb;
-    vec3 e = imageLoad(GBUF_EMIS, c).rgb;
-    return max(r - vec3(0.75), vec3(0.0)) + e * 0.90;
+    vec4 e = imageLoad(GBUF_EMIS, c);
+    return e.rgb * clamp(e.a, 0.0, 2.5);
 }
 
 void main() {
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     if (pix.x >= width || pix.y >= height) return;
 
+    vec2 uv = (vec2(pix) + 0.5) / vec2(float(width), float(height));
+
+    // Optional live split-screen compare (left = Original nearest Saturn, right = Re:Frame)
     if (compare_split > 0 && pix.x < compare_split) {
-        vec4 orig = imageLoad(SRC_ORIG, pix);
-        if (abs(pix.x - compare_split) <= 1) orig = vec4(0.0, 0.96, 1.0, 1.0);
+        ivec2 spix = clamp(ivec2(uv * vec2(float(src_w), float(src_h))), ivec2(0), ivec2(src_w - 1, src_h - 1));
+        vec4 orig = imageLoad(SRC_ORIG, spix);
+        if (abs(pix.x - compare_split) <= 2) orig = vec4(0.0, 0.96, 1.0, 1.0);
         imageStore(FINAL_OUT, pix, orig);
         return;
     }
 
-    vec4 meta = imageLoad(GBUF_META, pix);
-    uint flags = uint(meta.z + 0.5);
+    vec4 g_alb  = imageLoad(GBUF_ALBEDO, pix);
+    vec4 g_norm = imageLoad(GBUF_NORMAL, pix);
+    vec4 g_meta = imageLoad(GBUF_META, pix);
+    vec4 g_emis = imageLoad(GBUF_EMIS, pix);
+
+    uint flags = uint(g_meta.z + 0.5);
     if ((flags & 1u) != 0u) {
-        imageStore(FINAL_OUT, pix, imageLoad(SRC_ORIG, pix));
+        // Razor-sharp HD UI (from atlas if replaced, or crisp original)
+        imageStore(FINAL_OUT, pix, vec4(g_alb.rgb, 1.0));
         return;
     }
 
-    vec3 rad = imageLoad(RAD_IN, pix).rgb;
+    vec3 albedo = srgb_to_lin(g_alb.rgb);
+    float metallic = g_alb.a;
+    vec3 N = normalize(g_norm.xyz * 2.0 - 1.0);
+    float roughness = clamp(g_norm.a, 0.06, 0.96);
+    float z_depth = g_meta.x;
+    float ao = g_meta.y;
 
-    // Multi-scale radial + sci-fi horizontal anamorphic lens streak bloom
-    vec3 bloom = vec3(0.0);
-    if (bloom_strength > 0.001) {
-        const ivec2 ring1[8] = ivec2[8](
-            ivec2( 3,  0), ivec2(-3,  0), ivec2( 0,  3), ivec2( 0, -3),
-            ivec2( 2,  2), ivec2(-2,  2), ivec2( 2, -2), ivec2(-2, -2)
-        );
-        const ivec2 ring2[8] = ivec2[8](
-            ivec2( 8,  0), ivec2(-8,  0), ivec2( 0,  8), ivec2( 0, -8),
-            ivec2( 6,  6), ivec2(-6,  6), ivec2( 6, -6), ivec2(-6, -6)
-        );
-        for (int i = 0; i < 8; i++) {
-            bloom += sample_bloom_tap(pix + ring1[i]) * 0.065;
-            bloom += sample_bloom_tap(pix + ring2[i]) * 0.038;
-        }
-        // Horizontal anamorphic streak (cinematic cyan/plasma glare)
-        for (int s = 1; s <= 4; s++) {
-            int dx = s * 6;
-            float w = 0.045 / float(s);
-            vec3 htap = sample_bloom_tap(pix + ivec2(dx, 0)) + sample_bloom_tap(pix - ivec2(dx, 0));
-            bloom += htap * vec3(0.75, 0.95, 1.25) * w;
-        }
-        rad += bloom * bloom_strength;
+    vec3 V = normalize(vec3((0.5 - uv.x) * 0.28, (0.5 - uv.y) * 0.28, 1.0));
+    if (dot(N, V) < 0.0) N = -N;
+    vec3 L_sun = normalize(sun_dir_rad.xyz);
+
+    // 1. Joint-bilateral upsample of adaptive-res RT/PT lighting & soft shadows
+    vec4 rt = upsample_rt(uv, z_depth, N);
+    float sun_vis = (render_mode >= 2) ? clamp(rt.a, 0.18, 1.0) : 1.0;
+
+    // 2. Full-Resolution (1080p/2K/4K) Cook-Torrance GGX Direct Sun + Ambient Hemisphere
+    vec3 Lo = eval_pbr(N, V, L_sun, albedo, roughness, metallic) * sun_color_int.rgb * (sun_color_int.w * 1.25) * sun_vis;
+
+    // Ambient fill balanced for daylight/orbital clarity (no dark mud, no flat washout)
+    vec3 env_diff = mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * sky_color.w;
+    float diff_weight = (render_mode >= 3) ? 0.65 : 0.90;
+    Lo += albedo * (1.0 - metallic * 0.65) * env_diff * (ao * diff_weight);
+
+    // Crisp rim light on 3D metallic ships & bosses
+    if (metallic > 0.45) {
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+        Lo += vec3(0.32, 0.78, 1.12) * rim * (0.35 + 0.50 * sun_vis);
     }
 
-    // Subtle cinematic contrast & ACES filmic tonemapping
-    vec3 mapped = aces_tonemap(rad * exposure * 1.08);
-    // Gentle vibrance boost on highlights
+    // 3. Add Upsampled Ray-Traced Reflections, Path-Traced GI & Dynamic Point Lights
+    Lo += rt.rgb * ao;
+
+    // 4. Add Full-Res Emissive + Clean Selective Bloom (ONLY from genuine emissive sources!)
+    Lo += g_emis.rgb;
+    if (bloom_strength > 0.001) {
+        int rad1 = max(2, width / 480);
+        int rad2 = max(5, width / 200);
+        vec3 bloom = vec3(0.0);
+        const ivec2 d8[8] = ivec2[8](
+            ivec2( 1,  0), ivec2(-1,  0), ivec2( 0,  1), ivec2( 0, -1),
+            ivec2( 1,  1), ivec2(-1,  1), ivec2( 1, -1), ivec2(-1, -1)
+        );
+        for (int i = 0; i < 8; i++) {
+            bloom += sample_emis_bloom(pix + d8[i] * rad1) * 0.055;
+            bloom += sample_emis_bloom(pix + d8[i] * rad2) * 0.032;
+        }
+        // Subtle horizontal anamorphic sci-fi flare on lasers & explosions
+        for (int s = 1; s <= 3; s++) {
+            int dx = s * rad2;
+            vec3 ht = sample_emis_bloom(pix + ivec2(dx, 0)) + sample_emis_bloom(pix - ivec2(dx, 0));
+            bloom += ht * vec3(0.80, 0.96, 1.20) * (0.032 / float(s));
+        }
+        Lo += bloom * bloom_strength;
+    }
+
+    // Preserve natural scene clarity + ACES filmic tonemap
+    vec3 mapped = aces_tonemap(Lo * exposure * 1.12);
     float l = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    mapped = clamp(mix(vec3(l), mapped, 1.12), 0.0, 1.0);
+    mapped = clamp(mix(vec3(l), mapped, 1.10), 0.0, 1.0);
     vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
     imageStore(FINAL_OUT, pix, vec4(srgb, 1.0));
 }

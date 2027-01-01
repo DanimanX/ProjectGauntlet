@@ -1,4 +1,4 @@
-// FireHearth / ProjectGauntlet recomp: the GPU renderer (SDL_GPU compute + Re:Frame PBR/RT/PT).
+// FireHearth / ProjectGauntlet recomp: the GPU renderer (SDL_GPU compute + Re:Frame 1080p/2K/4K PBR/RT/PT).
 //
 // Replays a frame's video log (src/machine/video_log.h) at scale N: VDP1 erases, CPU
 // framebuffer writes and command-list draws go into two N x framebuffers kept on the GPU
@@ -6,9 +6,11 @@
 // texture of (width * N) x (height * N). At N = 1 and render_mode = 0 (Original) the
 // picture is the software reference's, bit for bit (tools/fhgpu --check).
 //
-// When render_mode >= 1 (1 = HD PBR, 2 = Ray Tracing, 3 = Path Tracing), the Re:Frame
-// compute pipeline extracts 2.5D/3D primitives, dynamic emissive lights, and per-primitive
-// HD PBR textures, then executes G-Buffer -> RT/PT -> SVGF-lite Denoise -> Bloom/ACES Tonemap.
+// When render_mode >= 1 (1 = HD PBR, 2 = Ray Tracing, 3 = Path Tracing), the decoupled
+// Re:Frame compute pipeline renders a Full-Res (Native / 1080p / 2K / 4K) G-Buffer with
+// per-primitive 1080p/2K/4K PBR Atlas textures, traces RT/PT at adaptive resolution for
+// locked 60+ FPS, denoises (SVGF-lite), and performs Joint-Bilateral Full-Res PBR Composite,
+// Anamorphic Bloom & ACES Filmic Tonemapping.
 #pragma once
 #include <SDL3/SDL.h>
 #include <cstdint>
@@ -21,7 +23,10 @@ extern "C" {
 struct ReFrameConfig {
     int render_mode = 0;       // 0 = Original, 1 = HD PBR, 2 = Ray Tracing, 3 = Path Tracing
     int quality = 1;           // 0 = Low, 1 = Medium, 2 = High
-    bool auto_pbr = true;      // Heuristic PBR materials + procedural normal/roughness
+    int tex_tier = 0;          // 0 = 1080p (2K atlas), 1 = 2K (4K atlas), 2 = 4K (4K atlas, 512px tiles)
+    int output_res = 0;        // 0 = Native scale, 1 = 1080p, 2 = 2K (1440p), 3 = 4K (2160p)
+    bool widescreen = false;   // false = 4:3 (1440x1080 / 1920x1440 / 2880x2160), true = 16:9 (1920x1080 / 2560x1440 / 3840x2160)
+    bool auto_pbr = true;      // Heuristic PBR materials + procedural wave/metal normals
     float bloom = 0.50f;       // 0..1 emissive & highlight bloom strength
     float exposure = 1.0f;     // 0.5..2.0 exposure multiplier
     int compare_split = 0;     // 0 = off, >0 = pixel X split (left Original, right Next-Gen)
@@ -34,46 +39,33 @@ public:
     GpuVideo(const GpuVideo&) = delete;
     GpuVideo& operator=(const GpuVideo&) = delete;
 
-    // dev must accept SPIR-V or MSL. Returns false (with SDL_GetError) if the shaders cannot load.
     bool init(SDL_GPUDevice* dev, int scale);
     void shutdown();
-    // Changes N. The framebuffers restart empty: re-attach the video log afterwards so
-    // that the next frame re-seeds them from the machine's.
     bool set_scale(int scale);
     int scale() const { return scale_; }
     void set_fmv_smooth(bool on) { fmv_smooth_ = on; }
 
-    // Configure Re:Frame Next-Gen rendering pipeline.
     void set_reframe(const ReFrameConfig& cfg);
     const ReFrameConfig& reframe() const { return reframe_; }
     void set_tex_pack(TexPack* tp) { tex_pack_ = tp; }
     void set_telemetry(const RfTelemetryHints& hints) { hints_ = hints; }
 
-    // Records the frame's work into cb (the uploads happen here). Returns true if a
-    // picture was composed; output() then holds it until the next composed frame.
     bool render(SDL_GPUCommandBuffer* cb, const video_log_t* log);
-
-    // Runs the Re:Frame GPU PBR/RT/PT pipeline directly on an RGBA8 gameplay image (for
-    // offline visual benchmarks and before/after showcase renders).
     bool render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgba, int w, int h);
 
-    // Post passes on the last composed picture, recorded into cb: xBR to xbr_scale x the
-    // picture (0 = off; meant for pictures composed at N = 1), then the CRT look at
-    // crt_w x crt_h (crt 0 = off, 1 = subtle, 2 = strong). Returns the texture to show and
-    // its size; output() itself when both are off.
     SDL_GPUTexture* post(SDL_GPUCommandBuffer* cb, int xbr_scale, int crt, int crt_w, int crt_h, int& w, int& h);
 
     SDL_GPUTexture* output() const { return (reframe_active_ && rf_final_) ? rf_final_ : out_; }
     SDL_GPUTexture* original_output() const { return out_; }
-    int out_w() const { return out_w_; }
-    int out_h() const { return out_h_; }
+    int out_w() const { return (reframe_active_ && rf_final_) ? rf_w_ : out_w_; }
+    int out_h() const { return (reframe_active_ && rf_final_) ? rf_h_ : out_h_; }
+    int rt_w() const { return rt_w_; }
+    int rt_h() const { return rt_h_; }
 
-    // Test helpers: synchronous downloads (submit and wait).
     bool read_output(std::vector<uint32_t>& px);            // 0x00RRGGBB
     bool read_texture(SDL_GPUTexture* t, int w, int h, std::vector<uint32_t>& px);
     bool read_fb(int which, std::vector<uint16_t>& words);  // (512 N) x (256 N)
 
-    // Diagnostics from the last render()
     double last_prep_ms = 0;
     size_t last_jobs = 0, last_tile_entries = 0;
     size_t last_rf_prims = 0, last_rf_lights = 0;
@@ -84,7 +76,8 @@ private:
     bool ensure_output(int w, int h);
     bool ensure_tex(SDL_GPUTexture*& t, int& tw, int& th, int w, int h,
                     SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
-    bool ensure_reframe_targets(int w, int h);
+    void compute_target_dims(int src_w, int src_h, int& dst_w, int& dst_h, int& rt_w, int& rt_h) const;
+    bool ensure_reframe_targets(int full_w, int full_h, int rt_w, int rt_h);
     bool ensure_atlas_textures(SDL_GPUCommandBuffer* cb);
     bool run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, const vlog_v2_t* v2);
     SDL_GPUComputePipeline* make_pipeline(const uint8_t* code, size_t size, uint32_t ro_textures, uint32_t ro_buffers,
@@ -111,15 +104,16 @@ private:
     SDL_GPUTexture *xbr_ = nullptr, *crt_ = nullptr;
     int xbr_w_ = 0, xbr_h_ = 0, crt_w_ = 0, crt_h_ = 0;
 
-    // Re:Frame GPU targets (sized to out_w_ x out_h_)
+    // Re:Frame GPU targets: full-res (rf_w_ x rf_h_) + adaptive RT-res (rt_w_ x rt_h_)
     SDL_GPUTexture *gbuf_albedo_ = nullptr, *gbuf_normal_ = nullptr, *gbuf_meta_ = nullptr, *gbuf_emis_ = nullptr;
     SDL_GPUTexture *rf_rad_ = nullptr, *rf_denoised_ = nullptr, *rf_hist_[2] = {nullptr, nullptr};
     SDL_GPUTexture *rf_final_ = nullptr;
     int rf_w_ = 0, rf_h_ = 0;
+    int rt_w_ = 0, rt_h_ = 0;
     int rf_hist_idx_ = 0;
     int rf_frame_idx_ = 0;
 
-    // PBR Atlas textures (1024x1024 or 1x1 dummy when empty)
+    // PBR Atlas textures (2048x2048 for 1080p, 4096x4096 for 2K/4K, or 4x4 dummy when empty)
     SDL_GPUTexture *atlas_alb_ = nullptr, *atlas_nrm_ = nullptr, *atlas_orm_ = nullptr, *atlas_emi_ = nullptr;
     int atlas_dim_ = 0;
     uint64_t atlas_gen_ = 0;

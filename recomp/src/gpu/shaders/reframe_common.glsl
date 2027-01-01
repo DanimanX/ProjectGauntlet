@@ -11,6 +11,7 @@ const uint RF_FLAG_QUAD_3D    = 1u << 2;
 const uint RF_FLAG_EMISSIVE   = 1u << 3;
 const uint RF_FLAG_HALF_TRANS = 1u << 4;
 const uint RF_FLAG_FLAT_POLY  = 1u << 5;
+const uint RF_FLAG_WATER_BG   = 1u << 6;
 
 struct RfPrim {
     vec2 v0, v1, v2, v3;

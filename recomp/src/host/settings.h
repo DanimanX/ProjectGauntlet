@@ -14,6 +14,8 @@ struct Settings {
     int render_scale = 1;          // internal resolution multiplier 1..8 (GPU video: VDP1/VDP2 redrawn at N x)
     int render_mode = 0;           // 0 = Original, 1 = HD PBR, 2 = Ray Tracing, 3 = Path Tracing
     int rt_quality = 1;            // 0 = Low, 1 = Medium, 2 = High
+    int tex_tier = 0;              // 0 = 1080p (2K atlas), 1 = 2K (4K atlas), 2 = 4K (4K atlas 512px)
+    int output_res = 0;            // 0 = Native Scale, 1 = 1080p, 2 = 2K (1440p), 3 = 4K (2160p)
     bool pbr_auto_materials = true;// heuristic PBR materials + procedural normal/roughness
     int bloom = 50;                // 0..100 % emissive & highlight bloom
     int exposure = 100;            // 50..200 % exposure (0.5x..2.0x)
@@ -95,6 +97,8 @@ struct Settings {
             else if (k == "render_scale") render_scale = iv;
             else if (k == "render_mode") render_mode = iv;
             else if (k == "rt_quality") rt_quality = iv;
+            else if (k == "tex_tier") tex_tier = iv;
+            else if (k == "output_res") output_res = iv;
             else if (k == "pbr_auto_materials") pbr_auto_materials = iv != 0;
             else if (k == "bloom") bloom = iv;
             else if (k == "exposure") exposure = iv;
@@ -130,6 +134,8 @@ struct Settings {
         render_scale = clampi(render_scale, 1, 8, 1);
         render_mode = clampi(render_mode, 0, 3, 0);
         rt_quality = clampi(rt_quality, 0, 2, 1);
+        tex_tier = clampi(tex_tier, 0, 2, 0);
+        output_res = clampi(output_res, 0, 3, 0);
         bloom = clampi(bloom, 0, 100, 50);
         exposure = clampi(exposure, 50, 200, 100);
         window_scale = clampi(window_scale, 1, 8, 3);
@@ -148,14 +154,14 @@ struct Settings {
         std::fprintf(f,
             "# ProjectGauntlet (Thunder Force V recomp) settings\n"
             "disc=%s\nalt_disc=%s\nbios=%s\nwindow_scale=%d\nrender_scale=%d\n"
-            "render_mode=%d\nrt_quality=%d\npbr_auto_materials=%d\nbloom=%d\nexposure=%d\n"
+            "render_mode=%d\nrt_quality=%d\ntex_tier=%d\noutput_res=%d\npbr_auto_materials=%d\nbloom=%d\nexposure=%d\n"
             "aspect=%d\nlinear=%d\nshow_fps=%d\nfullscreen=%d\n"
             "volume=%d\nboost_db=%d\naudio_remaster=%d\ncdda_replace=%d\n"
             "audio_lang=%d\ntext_lang=%d\nsubtitles=%d\n"
             "hd_textures=%d\nfmv_upscale=%d\nfast_cd=%d\n"
             "bezel=%d\nbezel_anim=%d\nbezel_hud=%d\nscanlines=%d\ntouch_controls=%d\ntouch_opacity=%d\nrenderer=%s\n",
             disc.c_str(), alt_disc.c_str(), bios.c_str(), window_scale, render_scale,
-            render_mode, rt_quality, pbr_auto_materials, bloom, exposure,
+            render_mode, rt_quality, tex_tier, output_res, pbr_auto_materials, bloom, exposure,
             aspect, linear, show_fps, fullscreen,
             volume, boost_db, audio_remaster, cdda_replace,
             audio_lang, text_lang, subtitles,

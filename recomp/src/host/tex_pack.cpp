@@ -57,7 +57,6 @@ inline uint32_t pack_rgba(float r, float g, float b, float a) {
     return (A << 24) | (B << 16) | (G << 8) | R;
 }
 
-// Bilinear resample RGBA8 image to dst_w x dst_h.
 void resample_rgba(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, int dh) {
     for (int y = 0; y < dh; y++) {
         const float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
@@ -102,12 +101,24 @@ uint32_t parse_surface_name(const char* s) {
 } // namespace
 
 // -----------------------------------------------------------------------------
-// PbrAtlas
+// PbrAtlas (2048x2048 for 1080p, 4096x4096 for 2K & 4K)
 // -----------------------------------------------------------------------------
+
+void PbrAtlas::configure_tier(int tier) {
+    int new_dim = 2048;
+    int new_tile = 256;
+    if (tier == RF_TEX_2K) { new_dim = 4096; new_tile = 384; }
+    else if (tier >= RF_TEX_4K) { new_dim = 4096; new_tile = 512; }
+    if (new_dim != dim || new_tile != max_tile) {
+        dim = new_dim;
+        max_tile = new_tile;
+        clear();
+    }
+}
 
 void PbrAtlas::init() {
     if (initialized) return;
-    const size_t n = (size_t)kSize * kSize;
+    const size_t n = (size_t)dim * (size_t)dim;
     albedo.assign(n, 0xFF808080u);
     normal.assign(n, 0xFFFF8080u);    // (0.5, 0.5, 1.0, 1.0)
     orm.assign(n, 0xFF2673FFu);       // AO=1, Rough=0.45, Metal=0.15
@@ -137,44 +148,41 @@ bool PbrAtlas::pack(TexEntry& ent) {
     if (ent.atlas_w > 0 && ent.atlas_h > 0) return true;
 
     int pw = ent.w, ph = ent.h;
-    constexpr int kMaxTile = 256;
-    if (pw > kMaxTile || ph > kMaxTile) {
-        const float s = (float)kMaxTile / (float)std::max(pw, ph);
+    if (pw > max_tile || ph > max_tile) {
+        const float s = (float)max_tile / (float)std::max(pw, ph);
         pw = std::max(1, (int)(pw * s));
         ph = std::max(1, (int)(ph * s));
     }
 
-    if (cur_x + pw + 1 >= kSize) {
+    if (cur_x + pw + 2 >= dim) {
         cur_x = 1;
-        cur_y += row_h + 1;
+        cur_y += row_h + 2;
         row_h = 0;
     }
-    if (cur_y + ph + 1 >= kSize) {
-        // Atlas full: reset shelves for next pack cycle
-        cur_x = 1;
-        cur_y = 1;
-        row_h = 0;
+    if (cur_y + ph + 2 >= dim) {
+        // Atlas full: skip packing additional tiles rather than corrupting active tiles
+        return false;
     }
 
     const int ax = cur_x, ay = cur_y;
-    cur_x += pw + 1;
+    cur_x += pw + 2;
     row_h = std::max(row_h, ph);
 
     auto blit_layer = [&](const std::vector<uint32_t>& src, std::vector<uint32_t>& dst, uint32_t fallback) {
         if (src.empty()) {
             for (int y = 0; y < ph; y++)
                 for (int x = 0; x < pw; x++)
-                    dst[(size_t)(ay + y) * kSize + (ax + x)] = fallback;
+                    dst[(size_t)(ay + y) * dim + (ax + x)] = fallback;
             return;
         }
         if (pw == ent.w && ph == ent.h && src.size() == (size_t)ent.w * ent.h) {
             for (int y = 0; y < ph; y++)
-                std::memcpy(&dst[(size_t)(ay + y) * kSize + ax], &src[(size_t)y * pw], (size_t)pw * 4u);
+                std::memcpy(&dst[(size_t)(ay + y) * dim + ax], &src[(size_t)y * pw], (size_t)pw * 4u);
         } else {
             std::vector<uint32_t> tmp((size_t)pw * ph);
             resample_rgba(src.data(), ent.w, ent.h, tmp.data(), pw, ph);
             for (int y = 0; y < ph; y++)
-                std::memcpy(&dst[(size_t)(ay + y) * kSize + ax], &tmp[(size_t)y * pw], (size_t)pw * 4u);
+                std::memcpy(&dst[(size_t)(ay + y) * dim + ax], &tmp[(size_t)y * pw], (size_t)pw * 4u);
         }
     };
 
@@ -205,6 +213,40 @@ const char* TexPack::surface_name(uint32_t s) {
     case RF_SURF_UI:        return "ui";
     default:                return "default";
     }
+}
+
+const char* TexPack::tier_name(int tier) {
+    switch (tier) {
+    case RF_TEX_2K: return "2K";
+    case RF_TEX_4K: return "4K";
+    default:        return "1080p";
+    }
+}
+
+void TexPack::set_tier(int tier) {
+    tier = std::clamp(tier, (int)RF_TEX_1080P, (int)RF_TEX_4K);
+    if (tier != tex_tier) {
+        tex_tier = tier;
+        clear();
+        atlas_.configure_tier(tier);
+    } else {
+        atlas_.configure_tier(tier);
+    }
+}
+
+std::string TexPack::active_pack_dir() const {
+    std::error_code ec;
+    const char* suffix = (tex_tier == RF_TEX_4K) ? "4k" : ((tex_tier == RF_TEX_2K) ? "2k" : "1080p");
+    // Check pack_dir/<tier> (e.g. textures/4k) and pack_dir_<tier> (e.g. textures_4k) before fallback pack_dir
+    const fs::path sub = fs::path(pack_dir) / suffix;
+    if (fs::is_directory(sub, ec)) return sub.string();
+    const fs::path sib = pack_dir + "_" + suffix;
+    if (fs::is_directory(sib, ec)) return sib.string();
+    return pack_dir;
+}
+
+void TexPack::begin_frame() {
+    frame_cache_.clear();
 }
 
 uint64_t TexPack::hash_rgba(const uint32_t* px, int w, int h) {
@@ -286,8 +328,8 @@ PbrMaterial TexPack::classify_vdp1_material(const v1_cmd_t& cmd, const uint32_t*
     if (!rgba || w <= 0 || h <= 0) {
         if (cmd.kind == V1K_QUAD) {
             m.surface = RF_SURF_HULL;
-            m.metallic = 0.70f;
-            m.roughness = 0.30f;
+            m.metallic = 0.72f;
+            m.roughness = 0.26f;
         }
         return m;
     }
@@ -309,13 +351,13 @@ PbrMaterial TexPack::classify_vdp1_material(const v1_cmd_t& cmd, const uint32_t*
         const float sat = mx > 1e-4f ? (mx - mn) / mx : 0.0f;
         sum_luma += lum;
         sum_sat += sat;
-        if (lum > 0.72f) {
+        if (lum > 0.76f) {
             hot++;
             er += r; eg += g; eb += b;
         }
         if (r > 0.75f && g > 0.35f && b < 0.35f) fiery++;
-        if ((b > 0.70f && g > 0.55f) || (r > 0.75f && b > 0.65f)) cyan_energy++;
-        if (sat < 0.35f && lum > 0.18f && lum < 0.85f) metallic_px++;
+        if ((b > 0.72f && g > 0.58f && r < 0.45f) || (r > 0.75f && b > 0.68f && g < 0.45f)) cyan_energy++;
+        if (sat < 0.38f && lum > 0.14f && lum < 0.82f) metallic_px++;
     }
 
     if (opaque == 0) return m;
@@ -335,26 +377,26 @@ PbrMaterial TexPack::classify_vdp1_material(const v1_cmd_t& cmd, const uint32_t*
         m.emissive_b = std::clamp(eb * ih, 0.0f, 1.0f);
     }
 
-    if (fiery_ratio > 0.28f && avg_lum > 0.45f) {
+    if (fiery_ratio > 0.28f && avg_lum > 0.42f) {
         m.surface = RF_SURF_EXPLOSION;
-        m.roughness = 0.45f;
+        m.roughness = 0.48f;
         m.metallic = 0.0f;
-        m.emissive_strength = half_trans ? 4.2f : 3.2f;
-    } else if (half_trans || (energy_ratio > 0.30f && avg_lum > 0.48f) || (hot_ratio > 0.42f && avg_sat > 0.38f)) {
+        m.emissive_strength = half_trans ? 3.2f : 2.4f;
+    } else if (half_trans || (energy_ratio > 0.32f && avg_lum > 0.46f) || (hot_ratio > 0.52f && avg_sat > 0.42f)) {
         m.surface = RF_SURF_ENERGY;
         m.roughness = 0.18f;
         m.metallic = 0.05f;
-        m.emissive_strength = half_trans ? 3.5f : 2.6f;
+        m.emissive_strength = half_trans ? 2.6f : 1.9f;
     } else if (cmd.kind == V1K_QUAD || metal_ratio > 0.42f) {
         m.surface = RF_SURF_HULL;
-        m.metallic = std::clamp(0.55f + 0.32f * metal_ratio, 0.50f, 0.88f);
-        m.roughness = std::clamp(0.36f - 0.12f * metal_ratio, 0.18f, 0.42f);
-        m.emissive_strength = hot_ratio > 0.12f ? 0.65f : 0.0f;
+        m.metallic = std::clamp(0.58f + 0.30f * metal_ratio, 0.52f, 0.88f);
+        m.roughness = std::clamp(0.34f - 0.12f * metal_ratio, 0.16f, 0.38f);
+        m.emissive_strength = 0.0f;
     } else {
         m.surface = RF_SURF_DEFAULT;
-        m.metallic = 0.25f;
-        m.roughness = 0.45f;
-        m.emissive_strength = hot_ratio > 0.25f ? 0.8f : 0.0f;
+        m.metallic = 0.22f;
+        m.roughness = 0.48f;
+        m.emissive_strength = 0.0f;
     }
     return m;
 }
@@ -375,7 +417,7 @@ void TexPack::synthesize_procedural_pbr(const uint32_t* albedo, int w, int h, co
         return ((px >> 24) < 128u) ? 0.0f : luma_rgba(px);
     };
 
-    const float normal_strength = (mat.surface == RF_SURF_HULL) ? 2.4f : 1.6f;
+    const float normal_strength = (mat.surface == RF_SURF_HULL) ? 2.6f : 1.5f;
 
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
@@ -388,7 +430,6 @@ void TexPack::synthesize_procedural_pbr(const uint32_t* albedo, int w, int h, co
                 out_emissive[idx] = 0u;
                 continue;
             }
-            // 3x3 Sobel height-to-normal
             const float tl = sample_h(x - 1, y - 1), t = sample_h(x, y - 1), tr = sample_h(x + 1, y - 1);
             const float l  = sample_h(x - 1, y),     c = sample_h(x, y),     r  = sample_h(x + 1, y);
             const float bl = sample_h(x - 1, y + 1), b = sample_h(x, y + 1), br = sample_h(x + 1, y + 1);
@@ -401,21 +442,19 @@ void TexPack::synthesize_procedural_pbr(const uint32_t* albedo, int w, int h, co
             nx *= inv_len; ny *= inv_len; nz *= inv_len;
             out_normal[idx] = pack_rgba(nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, nz * 0.5f + 0.5f, 1.0f);
 
-            // Micro-AO and roughness modulation from local contrast
             const float avg_nb = (tl + t + tr + l + r + bl + b + br) * 0.125f;
-            const float ao = std::clamp(0.85f + (c - avg_nb) * 0.6f, 0.45f, 1.0f);
+            const float ao = std::clamp(0.86f + (c - avg_nb) * 0.6f, 0.45f, 1.0f);
             const float rough = std::clamp(mat.roughness + (0.5f - c) * 0.18f, 0.08f, 0.95f);
             out_orm[idx] = pack_rgba(ao, rough, mat.metallic, 1.0f);
 
-            // Emissive mask: bright/saturated pixels glow
             const float cr = (float)(px & 0xFFu) * (1.0f / 255.0f);
             const float cg = (float)((px >> 8) & 0xFFu) * (1.0f / 255.0f);
             const float cb = (float)((px >> 16) & 0xFFu) * (1.0f / 255.0f);
             float em = 0.0f;
             if (mat.surface == RF_SURF_ENERGY || mat.surface == RF_SURF_EXPLOSION) {
-                em = std::clamp(c * 1.25f, 0.0f, 1.0f);
-            } else if (c > 0.78f && mat.emissive_strength > 0.01f) {
-                em = (c - 0.72f) / 0.28f;
+                em = std::clamp(c * 1.15f, 0.0f, 1.0f);
+            } else if (c > 0.85f && mat.emissive_strength > 0.1f) {
+                em = (c - 0.82f) / 0.18f;
             }
             out_emissive[idx] = pack_rgba(cr * em, cg * em, cb * em, em);
         }
@@ -425,7 +464,10 @@ void TexPack::synthesize_procedural_pbr(const uint32_t* albedo, int w, int h, co
 void TexPack::load_manifest() {
     if (manifest_loaded_) return;
     manifest_loaded_ = true;
-    const fs::path p = fs::path(pack_dir) / "materials.ini";
+    const std::string dir = active_pack_dir();
+    fs::path p = fs::path(dir) / "materials.ini";
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) p = fs::path(pack_dir) / "materials.ini";
     FILE* f = std::fopen(p.string().c_str(), "r");
     if (!f) return;
 
@@ -484,13 +526,54 @@ void TexPack::load_manifest() {
     std::fclose(f);
 }
 
+void TexPack::preload_pack() {
+    if (!enabled) return;
+    load_manifest();
+    const std::string dir = active_pack_dir();
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return;
+    atlas_.configure_tier(tex_tier);
+
+    // Preload all <16-hex-hash>.png files in active tier folder once at startup!
+    std::vector<uint64_t> hashes;
+    for (const auto& de : fs::directory_iterator(dir, ec)) {
+        if (!de.is_regular_file(ec)) continue;
+        const std::string stem = de.path().stem().string();
+        if (stem.size() != 16 || de.path().extension() != ".png") continue;
+        char* ep = nullptr;
+        const uint64_t h = std::strtoull(stem.c_str(), &ep, 16);
+        if (ep && (size_t)(ep - stem.c_str()) == 16) hashes.push_back(h);
+    }
+    std::sort(hashes.begin(), hashes.end());
+    for (uint64_t hash : hashes) {
+        if (cache_.count(hash)) continue;
+        TexEntry ent;
+        auto mit = manifest_.find(hash);
+        if (mit != manifest_.end()) ent.mat = mit->second;
+        if (try_load_pbr_files(hash, ent)) {
+            if (!ent.has_custom_normal || !ent.has_custom_orm || !ent.has_custom_emissive) {
+                std::vector<uint32_t> sn, sorm, sem;
+                synthesize_procedural_pbr(ent.rgba.data(), ent.w, ent.h, ent.mat, sn, sorm, sem);
+                if (!ent.has_custom_normal) ent.normal.swap(sn);
+                if (!ent.has_custom_orm) ent.orm.swap(sorm);
+                if (!ent.has_custom_emissive) ent.emissive.swap(sem);
+            }
+            atlas_.pack(ent);
+            loaded_++;
+            cache_.emplace(hash, std::move(ent));
+        }
+    }
+}
+
 bool TexPack::try_load_pbr_files(uint64_t hash, TexEntry& ent) {
     char base[32];
     std::snprintf(base, sizeof base, "%016llx", (unsigned long long)hash);
     std::error_code ec;
+    const std::string dir = active_pack_dir();
 
     auto load_png = [&](const std::string& fname, std::vector<uint32_t>& out, int& w, int& h) -> bool {
-        const fs::path p = fs::path(pack_dir) / fname;
+        fs::path p = fs::path(dir) / fname;
+        if (!fs::is_regular_file(p, ec) && dir != pack_dir) p = fs::path(pack_dir) / fname;
         if (!fs::is_regular_file(p, ec)) return false;
         int iw = 0, ih = 0;
         uint8_t* raw = fh_image_load(p.string().c_str(), &iw, &ih);
@@ -554,7 +637,6 @@ bool TexPack::try_load_pbr_files(uint64_t hash, TexEntry& ent) {
             ent.emissive.swap(tmp);
         }
         ent.has_custom_emissive = true;
-        if (ent.mat.emissive_strength < 0.5f) ent.mat.emissive_strength = 2.0f;
     }
     return true;
 }
@@ -591,36 +673,54 @@ const TexEntry* TexPack::resolve_vdp1(const v1_cmd_t& cmd, const uint8_t* vram, 
                                       PbrMaterial& out_mat, uint64_t& out_hash) {
     out_hash = 0;
     out_mat = PbrMaterial{};
-    std::vector<uint32_t> decoded;
+
+    // Per-frame fast cache keyed by (srca, lut/colr, w, h, color_mode) so repeated sprites
+    // in the same frame skip redundant VRAM decoding!
+    const uint64_t fkey = ((uint64_t)(cmd.srca & 0x7FFFFu)) |
+                          ((uint64_t)((cmd.color_mode == 1 ? cmd.lut : cmd.colr) & 0x7FFFFu) << 19) |
+                          ((uint64_t)(cmd.w & 0x3FFu) << 38) |
+                          ((uint64_t)(cmd.h & 0x1FFu) << 48) |
+                          ((uint64_t)(cmd.color_mode & 0x7u) << 57);
+    auto fit = frame_cache_.find(fkey);
+    if (fit != frame_cache_.end()) {
+        out_hash = fit->second.hash;
+        out_mat = fit->second.mat;
+        return fit->second.ent;
+    }
+
     int w = 0, h = 0;
-    if (!decode_vdp1_sprite(cmd, vram, cram, cram_mode, decoded, w, h)) {
+    if (!decode_vdp1_sprite(cmd, vram, cram, cram_mode, decode_scratch_, w, h)) {
         out_mat = classify_vdp1_material(cmd, nullptr, 0, 0);
+        frame_cache_.emplace(fkey, FrameFastHit{0, out_mat, nullptr});
         return nullptr;
     }
 
     load_manifest();
-    const uint64_t hash = hash_vdp1_sprite(cmd, decoded.data(), w, h);
+    const uint64_t hash = hash_vdp1_sprite(cmd, decode_scratch_.data(), w, h);
     out_hash = hash;
 
     auto it = cache_.find(hash);
     if (it != cache_.end()) {
         out_mat = it->second.mat;
         if (!dump_dir.empty()) {
-            maybe_dump(hash, decoded.data(), w, h, cmd.color_mode, cmd.srca, cmd.lut, stage, out_mat.surface);
+            maybe_dump(hash, decode_scratch_.data(), w, h, cmd.color_mode, cmd.srca, cmd.lut, stage, out_mat.surface);
         }
         if (pack_to_atlas && !it->second.missing && it->second.atlas_w == 0) {
+            atlas_.configure_tier(tex_tier);
             atlas_.pack(it->second);
         }
-        return it->second.missing ? nullptr : &it->second;
+        const TexEntry* res = it->second.missing ? nullptr : &it->second;
+        frame_cache_.emplace(fkey, FrameFastHit{hash, out_mat, res});
+        return res;
     }
 
-    PbrMaterial mat = auto_pbr ? classify_vdp1_material(cmd, decoded.data(), w, h) : PbrMaterial{};
+    PbrMaterial mat = auto_pbr ? classify_vdp1_material(cmd, decode_scratch_.data(), w, h) : PbrMaterial{};
     auto mit = manifest_.find(hash);
     if (mit != manifest_.end()) mat = mit->second;
     out_mat = mat;
 
     if (!dump_dir.empty()) {
-        maybe_dump(hash, decoded.data(), w, h, cmd.color_mode, cmd.srca, cmd.lut, stage, mat.surface);
+        maybe_dump(hash, decode_scratch_.data(), w, h, cmd.color_mode, cmd.srca, cmd.lut, stage, mat.surface);
     }
 
     TexEntry ent;
@@ -634,13 +734,18 @@ const TexEntry* TexPack::resolve_vdp1(const v1_cmd_t& cmd, const uint8_t* vram, 
             if (!ent.has_custom_emissive) ent.emissive.swap(sem);
         }
         loaded_++;
-        if (pack_to_atlas) atlas_.pack(ent);
+        if (pack_to_atlas) {
+            atlas_.configure_tier(tex_tier);
+            atlas_.pack(ent);
+        }
         auto [ins, _] = cache_.emplace(hash, std::move(ent));
+        frame_cache_.emplace(fkey, FrameFastHit{hash, out_mat, &ins->second});
         return &ins->second;
     }
 
     ent.missing = true;
     cache_.emplace(hash, std::move(ent));
+    frame_cache_.emplace(fkey, FrameFastHit{hash, out_mat, nullptr});
     return nullptr;
 }
 
@@ -658,7 +763,6 @@ void TexPack::maybe_dump(uint64_t hash, const uint32_t* px, int w, int h,
     const fs::path p = fs::path(dump_dir) / name;
     fh_image_save_png(p.string().c_str(), (const uint8_t*)px, w, h);
 
-    // Append metadata to manifest.csv for texture pack creators
     const fs::path mp = fs::path(dump_dir) / "manifest.csv";
     const bool need_hdr = !manifest_csv_header_ && !fs::exists(mp, ec);
     if (FILE* f = std::fopen(mp.string().c_str(), "a")) {
@@ -676,6 +780,7 @@ void TexPack::clear() {
     cache_.clear();
     manifest_.clear();
     dumped_.clear();
+    frame_cache_.clear();
     manifest_loaded_ = false;
     manifest_csv_header_ = false;
     loaded_ = 0;

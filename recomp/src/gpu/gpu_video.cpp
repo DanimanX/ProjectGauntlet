@@ -87,7 +87,7 @@ bool GpuVideo::init(SDL_GPUDevice* dev, int scale) {
     p_rf_gbuf_ = make_pipeline(FH_SH(reframe_gbuffer), 5, 4, 0, 4, 1, 16, 16);
     p_rf_trace_ = make_pipeline(FH_SH(reframe_trace), 5, 4, 0, 1, 1, 16, 16);
     p_rf_denoise_ = make_pipeline(FH_SH(reframe_denoise), 4, 0, 0, 2, 1, 16, 16);
-    p_rf_tonemap_ = make_pipeline(FH_SH(reframe_tonemap), 4, 0, 0, 1, 1, 16, 16);
+    p_rf_tonemap_ = make_pipeline(FH_SH(reframe_tonemap), 6, 0, 0, 1, 1, 16, 16);
 #undef FH_SH
     if (!p_prep_ || !p_raster_ || !p_erase_ || !p_cpufb_ || !p_compose_ || !p_xbr_ || !p_crt_ ||
         !p_rf_gbuf_ || !p_rf_trace_ || !p_rf_denoise_ || !p_rf_tonemap_) return false;
@@ -109,7 +109,7 @@ void GpuVideo::shutdown() {
     xbr_ = crt_ = gbuf_albedo_ = gbuf_normal_ = gbuf_meta_ = gbuf_emis_ = nullptr;
     rf_rad_ = rf_denoised_ = rf_hist_[0] = rf_hist_[1] = rf_final_ = nullptr;
     atlas_alb_ = atlas_nrm_ = atlas_orm_ = atlas_emi_ = nullptr;
-    rf_w_ = rf_h_ = atlas_dim_ = 0;
+    rf_w_ = rf_h_ = rt_w_ = rt_h_ = atlas_dim_ = 0;
     atlas_gen_ = 0;
     for (Buf* b : {&fb_[0], &fb_[1], &vram1_, &cmds_, &jobs_, &stops_, &tiles_, &tilejobs_, &px_,
                    &v2vram_, &cram_, &regs_, &rf_prims_, &rf_cells_, &rf_indices_, &rf_lights_})
@@ -210,39 +210,75 @@ bool GpuVideo::ensure_tex(SDL_GPUTexture*& t, int& tw, int& th, int w, int h, SD
 }
 
 void GpuVideo::set_reframe(const ReFrameConfig& cfg) {
-    if (cfg.render_mode != reframe_.render_mode) {
-        rf_frame_idx_ = 0; // reset temporal history on mode switch
+    if (cfg.render_mode != reframe_.render_mode || cfg.output_res != reframe_.output_res) {
+        rf_frame_idx_ = 0;
     }
     reframe_ = cfg;
     reframe_.render_mode = std::clamp(reframe_.render_mode, 0, 3);
     reframe_.quality = std::clamp(reframe_.quality, 0, 2);
+    reframe_.tex_tier = std::clamp(reframe_.tex_tier, 0, 2);
+    reframe_.output_res = std::clamp(reframe_.output_res, 0, 3);
     reframe_.bloom = std::clamp(reframe_.bloom, 0.0f, 1.5f);
     reframe_.exposure = std::clamp(reframe_.exposure, 0.25f, 3.0f);
+    if (tex_pack_) tex_pack_->set_tier(reframe_.tex_tier);
 }
 
-bool GpuVideo::ensure_reframe_targets(int w, int h) {
-    if (rf_w_ == w && rf_h_ == h && rf_final_) return true;
+void GpuVideo::compute_target_dims(int src_w, int src_h, int& dst_w, int& dst_h, int& rt_w, int& rt_h) const {
+    if (reframe_.output_res == 1) {
+        dst_h = 1080;
+        dst_w = reframe_.widescreen ? 1920 : 1440;
+    } else if (reframe_.output_res == 2) {
+        dst_h = 1440;
+        dst_w = reframe_.widescreen ? 2560 : 1920;
+    } else if (reframe_.output_res == 3) {
+        dst_h = 2160;
+        dst_w = reframe_.widescreen ? 3840 : 2880;
+    } else {
+        dst_w = src_w;
+        dst_h = src_h;
+    }
+    // Adaptive RT/PT resolution cap so 1080p, 2K, AND 4K all sustain >= 60 FPS on GPU!
+    const int max_rt_h = (reframe_.quality == 0) ? 360 : ((reframe_.quality == 1) ? 480 : 540);
+    if (dst_h <= max_rt_h) {
+        rt_w = dst_w;
+        rt_h = dst_h;
+    } else {
+        rt_h = max_rt_h;
+        rt_w = std::max(16, (dst_w * rt_h / dst_h) & ~1);
+    }
+}
+
+bool GpuVideo::ensure_reframe_targets(int full_w, int full_h, int rt_w, int rt_h) {
+    if (rf_w_ == full_w && rf_h_ == full_h && rt_w_ == rt_w && rt_h_ == rt_h && rf_final_) return true;
     int tw = 0, th = 0;
-    auto mk = [&](SDL_GPUTexture*& t, SDL_GPUTextureFormat fmt) {
+    auto mk_full = [&](SDL_GPUTexture*& t, SDL_GPUTextureFormat fmt) {
         tw = rf_w_; th = rf_h_;
-        return ensure_tex(t, tw, th, w, h, fmt);
+        return ensure_tex(t, tw, th, full_w, full_h, fmt);
+    };
+    auto mk_rt = [&](SDL_GPUTexture*& t, SDL_GPUTextureFormat fmt) {
+        tw = rt_w_; th = rt_h_;
+        return ensure_tex(t, tw, th, rt_w, rt_h, fmt);
     };
     const SDL_GPUTextureFormat hdr = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     const SDL_GPUTextureFormat ldr = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    if (!mk(gbuf_albedo_, hdr) || !mk(gbuf_normal_, hdr) || !mk(gbuf_meta_, hdr) || !mk(gbuf_emis_, hdr) ||
-        !mk(rf_rad_, hdr) || !mk(rf_denoised_, hdr) || !mk(rf_hist_[0], hdr) || !mk(rf_hist_[1], hdr) ||
-        !mk(rf_final_, ldr)) {
+    // Full-res G-Buffer uses rgba8 for Albedo+Normal (50% less 4K bandwidth!) and rgba16f for Meta+Emissive
+    if (!mk_full(gbuf_albedo_, ldr) || !mk_full(gbuf_normal_, ldr) ||
+        !mk_full(gbuf_meta_, hdr) || !mk_full(gbuf_emis_, hdr) || !mk_full(rf_final_, ldr) ||
+        !mk_rt(rf_rad_, hdr) || !mk_rt(rf_denoised_, hdr) ||
+        !mk_rt(rf_hist_[0], hdr) || !mk_rt(rf_hist_[1], hdr)) {
         return false;
     }
-    rf_w_ = w;
-    rf_h_ = h;
+    rf_w_ = full_w;
+    rf_h_ = full_h;
+    rt_w_ = rt_w;
+    rt_h_ = rt_h;
     rf_frame_idx_ = 0;
     return true;
 }
 
 bool GpuVideo::ensure_atlas_textures(SDL_GPUCommandBuffer* cb) {
     const bool have_atlas = tex_pack_ && tex_pack_->atlas().initialized;
-    const int need_dim = have_atlas ? PbrAtlas::kSize : 4;
+    const int need_dim = have_atlas ? tex_pack_->atlas().dim : 4;
     const uint64_t want_gen = have_atlas ? tex_pack_->atlas().generation : 1ull;
     if (atlas_alb_ && atlas_dim_ == need_dim && atlas_gen_ == want_gen) return true;
 
@@ -254,62 +290,67 @@ bool GpuVideo::ensure_atlas_textures(SDL_GPUCommandBuffer* cb) {
     if (!mk(atlas_alb_) || !mk(atlas_nrm_) || !mk(atlas_orm_) || !mk(atlas_emi_)) return false;
     atlas_dim_ = need_dim;
 
+    // Upload each atlas layer cleanly (avoids giant 256MB single staging buffer at 4096x4096)
     const uint32_t layer_bytes = (uint32_t)need_dim * (uint32_t)need_dim * 4u;
-    const uint32_t total_bytes = layer_bytes * 4u;
     SDL_GPUTransferBufferCreateInfo ti{};
     ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    ti.size = total_bytes;
+    ti.size = layer_bytes;
     SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(dev_, &ti);
     if (!tb) return false;
-    uint8_t* m = (uint8_t*)SDL_MapGPUTransferBuffer(dev_, tb, false);
-    if (!m) { SDL_ReleaseGPUTransferBuffer(dev_, tb); return false; }
+
+    SDL_GPUTexture* dsts[4] = {atlas_alb_, atlas_nrm_, atlas_orm_, atlas_emi_};
+    const uint32_t* srcs[4] = {nullptr, nullptr, nullptr, nullptr};
     if (have_atlas) {
         const PbrAtlas& a = tex_pack_->atlas();
-        std::memcpy(m + layer_bytes * 0u, a.albedo.data(), layer_bytes);
-        std::memcpy(m + layer_bytes * 1u, a.normal.data(), layer_bytes);
-        std::memcpy(m + layer_bytes * 2u, a.orm.data(), layer_bytes);
-        std::memcpy(m + layer_bytes * 3u, a.emissive.data(), layer_bytes);
-    } else {
-        uint32_t* p0 = (uint32_t*)(m + layer_bytes * 0u);
-        uint32_t* p1 = (uint32_t*)(m + layer_bytes * 1u);
-        uint32_t* p2 = (uint32_t*)(m + layer_bytes * 2u);
-        uint32_t* p3 = (uint32_t*)(m + layer_bytes * 3u);
-        for (int i = 0; i < need_dim * need_dim; i++) {
-            p0[i] = 0xFF808080u;
-            p1[i] = 0xFFFF8080u;
-            p2[i] = 0xFF2673FFu;
-            p3[i] = 0x00000000u;
-        }
+        srcs[0] = a.albedo.data();
+        srcs[1] = a.normal.data();
+        srcs[2] = a.orm.data();
+        srcs[3] = a.emissive.data();
     }
-    SDL_UnmapGPUTransferBuffer(dev_, tb);
+    const uint32_t fallbacks[4] = {0xFF808080u, 0xFFFF8080u, 0xFF2673FFu, 0x00000000u};
 
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cb);
-    SDL_GPUTexture* dsts[4] = {atlas_alb_, atlas_nrm_, atlas_orm_, atlas_emi_};
     for (int i = 0; i < 4; i++) {
-        SDL_GPUTextureTransferInfo src{tb, layer_bytes * (uint32_t)i, (Uint32)need_dim, (Uint32)need_dim};
-        SDL_GPUTextureRegion dst{};
-        dst.texture = dsts[i];
-        dst.w = (Uint32)need_dim;
-        dst.h = (Uint32)need_dim;
-        dst.d = 1;
-        SDL_UploadToGPUTexture(cp, &src, &dst, true);
+        uint8_t* m = (uint8_t*)SDL_MapGPUTransferBuffer(dev_, tb, true);
+        if (!m) { SDL_ReleaseGPUTransferBuffer(dev_, tb); return false; }
+        if (srcs[i]) {
+            std::memcpy(m, srcs[i], layer_bytes);
+        } else {
+            uint32_t* p = (uint32_t*)m;
+            for (int k = 0; k < need_dim * need_dim; k++) p[k] = fallbacks[i];
+        }
+        SDL_UnmapGPUTransferBuffer(dev_, tb);
+        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cb);
+        SDL_GPUTextureTransferInfo tsrc{tb, 0, (Uint32)need_dim, (Uint32)need_dim};
+        SDL_GPUTextureRegion tdst{};
+        tdst.texture = dsts[i];
+        tdst.w = (Uint32)need_dim;
+        tdst.h = (Uint32)need_dim;
+        tdst.d = 1;
+        SDL_UploadToGPUTexture(cp, &tsrc, &tdst, true);
+        SDL_EndGPUCopyPass(cp);
     }
-    SDL_EndGPUCopyPass(cp);
     SDL_ReleaseGPUTransferBuffer(dev_, tb);
     atlas_gen_ = want_gen;
     return true;
 }
 
 bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, const vlog_v2_t* v2) {
-    if (!ensure_reframe_targets(out_w_, out_h_)) return false;
+    int full_w = out_w_, full_h = out_h_, rt_w = out_w_, rt_h = out_h_;
+    compute_target_dims(out_w_, out_h_, full_w, full_h, rt_w, rt_h);
+    if (!ensure_reframe_targets(full_w, full_h, rt_w, rt_h)) return false;
 
+    if (tex_pack_) {
+        tex_pack_->set_tier(reframe_.tex_tier);
+        if (tex_pack_->enabled && !tex_pack_->atlas().initialized) {
+            tex_pack_->preload_pack();
+        }
+    }
     scene_.extract(log, v2->width, v2->height, tex_pack_, reframe_.auto_pbr, hints_);
     last_rf_prims = scene_.prims().size();
     last_rf_lights = scene_.lights().size();
 
     if (!ensure_atlas_textures(cb)) return false;
 
-    // Upload Re:Frame scene buffers (primitives, 32x24 spatial grid, dynamic lights)
     const uint32_t sz_prims = std::max<uint32_t>(16u, (uint32_t)(scene_.prims().size() * sizeof(RfPrim)));
     const uint32_t sz_cells = std::max<uint32_t>(16u, (uint32_t)(scene_.grid_cells().size() * sizeof(uint32_t)));
     const uint32_t sz_idx   = std::max<uint32_t>(16u, (uint32_t)(scene_.grid_indices().size() * sizeof(uint32_t)));
@@ -355,11 +396,11 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
     put(rf_lights_, sz_lights);
     SDL_EndGPUCopyPass(cp);
 
-    const uint32_t gx = groups((uint32_t)out_w_, 16);
-    const uint32_t gy = groups((uint32_t)out_h_, 16);
+    const uint32_t full_gx = groups((uint32_t)full_w, 16), full_gy = groups((uint32_t)full_h, 16);
+    const uint32_t rt_gx = groups((uint32_t)rt_w, 16), rt_gy = groups((uint32_t)rt_h, 16);
     rf_frame_idx_++;
 
-    // Pass 1: G-Buffer & Per-Primitive HD PBR Texture Replacement
+    // Pass 1: Full-Res (1080p/2K/4K) G-Buffer & Per-Primitive HD PBR Atlas Sampling
     {
         SDL_GPUStorageTextureReadWriteBinding rw[4] = {};
         rw[0].texture = gbuf_albedo_; rw[0].cycle = true;
@@ -373,15 +414,22 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
         SDL_GPUBuffer* ro_buf[4] = {rf_prims_.b, rf_cells_.b, rf_indices_.b, fb_[v2->display_fb & 1].b};
         SDL_BindGPUComputeStorageBuffers(pass, 0, ro_buf, 4);
         const bool have_atlas = tex_pack_ && tex_pack_->atlas().initialized;
-        struct { int32_t w, h, nprims, auto_pbr, atlas_sz, stage, vdp1_scale, fb_h; } u{
-            out_w_, out_h_, (int32_t)scene_.prims().size(), reframe_.auto_pbr ? 1 : 0,
-            have_atlas ? PbrAtlas::kSize : 0, (int32_t)hints_.stage, scale_, fb_h_};
+        struct {
+            int32_t w, h, src_w, src_h;
+            int32_t nprims, auto_pbr, atlas_sz, frame_idx;
+            int32_t vdp1_scale, fb_h, stage, pad0;
+        } u{
+            full_w, full_h, out_w_, out_h_,
+            (int32_t)scene_.prims().size(), reframe_.auto_pbr ? 1 : 0,
+            have_atlas ? tex_pack_->atlas().dim : 0, rf_frame_idx_,
+            scale_, fb_h_, (int32_t)hints_.stage, 0
+        };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, full_gx, full_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
 
-    // Pass 2: PBR / Ray Tracing / Path Tracing
+    // Pass 2: Adaptive-Res RT/PT Lighting (Soft Shadows + Ocean/Hull Reflections + 1-2 Bounce GI)
     {
         SDL_GPUStorageTextureReadWriteBinding rw{};
         rw.texture = rf_rad_;
@@ -393,26 +441,25 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
         SDL_GPUBuffer* ro_buf[4] = {rf_prims_.b, rf_cells_.b, rf_indices_.b, rf_lights_.b};
         SDL_BindGPUComputeStorageBuffers(pass, 0, ro_buf, 4);
         struct {
-            int32_t w, h, mode, quality;
-            int32_t nprims, nlights, frame_idx, pad0;
-            float sun_dir[4];
-            float sun_col[4];
-            float sky_col[4];
-            float gnd_col[4];
+            int32_t rt_w, rt_h, full_w, full_h;
+            int32_t mode, quality, nprims, nlights;
+            int32_t frame_idx, src_w, src_h, pad0;
+            float sun_dir[4], sun_col[4], sky_col[4], gnd_col[4];
         } u{
-            out_w_, out_h_, reframe_.render_mode, reframe_.quality,
-            (int32_t)scene_.prims().size(), (int32_t)scene_.lights().size(), rf_frame_idx_, 0,
+            rt_w, rt_h, full_w, full_h,
+            reframe_.render_mode, reframe_.quality, (int32_t)scene_.prims().size(), (int32_t)scene_.lights().size(),
+            rf_frame_idx_, out_w_, out_h_, 0,
             {scene_.sun_dir[0], scene_.sun_dir[1], scene_.sun_dir[2], reframe_.quality >= 2 ? 0.14f : 0.10f},
-            {scene_.sun_color[0], scene_.sun_color[1], scene_.sun_color[2], 1.55f},
+            {scene_.sun_color[0], scene_.sun_color[1], scene_.sun_color[2], 1.45f},
             {scene_.sky_color[0], scene_.sky_color[1], scene_.sky_color[2], 0.95f},
             {scene_.ground_color[0], scene_.ground_color[1], scene_.ground_color[2], 1.0f}
         };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, rt_gx, rt_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
 
-    // Pass 3: Temporal Accumulation & Edge-Aware À-Trous Spatial Denoiser (SVGF-lite)
+    // Pass 3: Adaptive-Res SVGF-lite Temporal + 5x5 À-Trous Denoiser
     {
         SDL_GPUTexture* hist_in = rf_hist_[rf_hist_idx_ & 1];
         SDL_GPUTexture* hist_out = rf_hist_[(rf_hist_idx_ + 1) & 1];
@@ -426,37 +473,46 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
         SDL_GPUTexture* ro_tex[4] = {rf_rad_, hist_in, gbuf_normal_, gbuf_meta_};
         SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 4);
         struct {
-            int32_t w, h, frame_idx, mode;
-            float temporal_alpha, spatial_strength, p0, p1;
+            int32_t rt_w, rt_h, full_w, full_h;
+            int32_t frame_idx, mode, p0, p1;
+            float temporal_alpha, spatial_strength, p2, p3;
         } u{
-            out_w_, out_h_, rf_frame_idx_, reframe_.render_mode,
-            reframe_.render_mode >= 3 ? 0.28f : 0.45f,
+            rt_w, rt_h, full_w, full_h,
+            rf_frame_idx_, reframe_.render_mode, 0, 0,
+            reframe_.render_mode >= 3 ? 0.30f : 0.45f,
             reframe_.render_mode >= 3 ? 1.15f : 0.75f,
             0.0f, 0.0f
         };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, rt_gx, rt_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
 
-    // Pass 4: Emissive Bloom + ACES Filmic Tonemapping
+    // Pass 4: Full-Res (1080p/2K/4K) Joint-Bilateral PBR Composite + Anamorphic Bloom + ACES Tonemap
     {
         SDL_GPUStorageTextureReadWriteBinding rw{};
         rw.texture = rf_final_;
         rw.cycle = true;
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, &rw, 1, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, p_rf_tonemap_);
-        SDL_GPUTexture* ro_tex[4] = {rf_denoised_, gbuf_emis_, out_, gbuf_meta_};
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 4);
+        SDL_GPUTexture* ro_tex[6] = {rf_denoised_, gbuf_albedo_, gbuf_normal_, gbuf_meta_, gbuf_emis_, out_};
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 6);
         struct {
-            int32_t w, h, compare_split, pad0;
-            float bloom, exposure, p1, p2;
+            int32_t w, h, rt_w, rt_h;
+            int32_t src_w, src_h, compare_split, mode;
+            float bloom, exposure, p0, p1;
+            float sun_dir[4], sun_col[4], sky_col[4], gnd_col[4];
         } u{
-            out_w_, out_h_, reframe_.compare_split, 0,
-            reframe_.bloom, reframe_.exposure, 0.0f, 0.0f
+            full_w, full_h, rt_w, rt_h,
+            out_w_, out_h_, reframe_.compare_split, reframe_.render_mode,
+            reframe_.bloom, reframe_.exposure, 0.0f, 0.0f,
+            {scene_.sun_dir[0], scene_.sun_dir[1], scene_.sun_dir[2], 0.12f},
+            {scene_.sun_color[0], scene_.sun_color[1], scene_.sun_color[2], 1.45f},
+            {scene_.sky_color[0], scene_.sky_color[1], scene_.sky_color[2], 0.95f},
+            {scene_.ground_color[0], scene_.ground_color[1], scene_.ground_color[2], 1.0f}
         };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, full_gx, full_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
     return true;
@@ -470,8 +526,8 @@ bool GpuVideo::ensure_output(int w, int h) {
 
 SDL_GPUTexture* GpuVideo::post(SDL_GPUCommandBuffer* cb, int xbr_scale, int crt, int crt_w, int crt_h, int& w, int& h) {
     SDL_GPUTexture* cur = output();
-    w = out_w_;
-    h = out_h_;
+    w = out_w();
+    h = out_h();
     if (!cur) return nullptr;
     auto pass = [&](SDL_GPUComputePipeline* p, SDL_GPUTexture* dst, const void* u, size_t usize, int dw, int dh) {
         SDL_GPUStorageTextureReadWriteBinding tw{};
@@ -790,12 +846,14 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
     return composed;
 }
 
-bool GpuVideo::read_output(std::vector<uint32_t>& px) { return read_texture(output(), out_w_, out_h_, px); }
+bool GpuVideo::read_output(std::vector<uint32_t>& px) { return read_texture(output(), out_w(), out_h(), px); }
 
 bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgba, int w, int h) {
     if (!rgba || w <= 0 || h <= 0) return false;
     if (!ensure_output(w, h)) return false;
-    if (!ensure_reframe_targets(w, h)) return false;
+    int full_w = w, full_h = h, rt_w = w, rt_h = h;
+    compute_target_dims(w, h, full_w, full_h, rt_w, rt_h);
+    if (!ensure_reframe_targets(full_w, full_h, rt_w, rt_h)) return false;
     if (!ensure_atlas_textures(cb)) return false;
 
     // Upload RGBA8 source picture into out_
@@ -946,7 +1004,8 @@ bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgb
     put(rf_prims_, sz_prims); put(rf_cells_, sz_cells); put(rf_indices_, sz_idx); put(rf_lights_, sz_lights);
     SDL_EndGPUCopyPass(cp);
 
-    const uint32_t gx = groups((uint32_t)w, 16), gy = groups((uint32_t)h, 16);
+    const uint32_t full_gx = groups((uint32_t)full_w, 16), full_gy = groups((uint32_t)full_h, 16);
+    const uint32_t rt_gx = groups((uint32_t)rt_w, 16), rt_gy = groups((uint32_t)rt_h, 16);
     rf_frame_idx_++;
 
     // Pass 1: G-Buffer
@@ -962,10 +1021,17 @@ bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgb
         SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 5);
         SDL_GPUBuffer* ro_buf[4] = {rf_prims_.b, rf_cells_.b, rf_indices_.b, fb_[0].b};
         SDL_BindGPUComputeStorageBuffers(pass, 0, ro_buf, 4);
-        struct { int32_t w, h, nprims, auto_pbr, atlas_sz, stage, vdp1_scale, fb_h; } u{
-            w, h, (int32_t)prims.size(), reframe_.auto_pbr ? 1 : 0, 0, 1, scale_, fb_h_};
+        struct {
+            int32_t w, h, src_w, src_h;
+            int32_t nprims, auto_pbr, atlas_sz, frame_idx;
+            int32_t vdp1_scale, fb_h, stage, pad0;
+        } u{
+            full_w, full_h, w, h,
+            (int32_t)prims.size(), reframe_.auto_pbr ? 1 : 0, 0, rf_frame_idx_,
+            scale_, fb_h_, 1, 0
+        };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, full_gx, full_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
     // Pass 2: RT/PT Trace
@@ -979,18 +1045,21 @@ bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgb
         SDL_GPUBuffer* ro_buf[4] = {rf_prims_.b, rf_cells_.b, rf_indices_.b, rf_lights_.b};
         SDL_BindGPUComputeStorageBuffers(pass, 0, ro_buf, 4);
         struct {
-            int32_t w, h, mode, quality, nprims, nlights, frame_idx, pad0;
+            int32_t rt_w, rt_h, full_w, full_h;
+            int32_t mode, quality, nprims, nlights;
+            int32_t frame_idx, src_w, src_h, pad0;
             float sun_dir[4], sun_col[4], sky_col[4], gnd_col[4];
         } u{
-            w, h, reframe_.render_mode, reframe_.quality,
-            (int32_t)prims.size(), (int32_t)lights.size(), rf_frame_idx_, 0,
+            rt_w, rt_h, full_w, full_h,
+            reframe_.render_mode, reframe_.quality, (int32_t)prims.size(), (int32_t)lights.size(),
+            rf_frame_idx_, w, h, 0,
             {0.42f, -0.48f, 0.77f, 0.14f},
-            {1.10f, 0.96f, 0.88f, 1.55f},
+            {1.10f, 0.96f, 0.88f, 1.45f},
             {0.14f, 0.24f, 0.46f, 0.95f},
             {0.08f, 0.14f, 0.28f, 1.0f}
         };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, rt_gx, rt_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
     // Pass 3: SVGF-lite Denoise
@@ -1005,24 +1074,40 @@ bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgb
         SDL_BindGPUComputePipeline(pass, p_rf_denoise_);
         SDL_GPUTexture* ro_tex[4] = {rf_rad_, hist_in, gbuf_normal_, gbuf_meta_};
         SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 4);
-        struct { int32_t w, h, frame_idx, mode; float temporal_alpha, spatial_strength, p0, p1; } u{
-            w, h, rf_frame_idx_, reframe_.render_mode, 0.35f, 1.1f, 0.0f, 0.0f};
+        struct {
+            int32_t rt_w, rt_h, full_w, full_h;
+            int32_t frame_idx, mode, p0, p1;
+            float temporal_alpha, spatial_strength, p2, p3;
+        } u{
+            rt_w, rt_h, full_w, full_h, rf_frame_idx_, reframe_.render_mode, 0, 0, 0.35f, 1.1f, 0.0f, 0.0f
+        };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, rt_gx, rt_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
-    // Pass 4: Bloom + ACES Tonemap
+    // Pass 4: Joint-Bilateral PBR Composite + Bloom + ACES Tonemap
     {
         SDL_GPUStorageTextureReadWriteBinding rw{};
         rw.texture = rf_final_; rw.cycle = true;
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cb, &rw, 1, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, p_rf_tonemap_);
-        SDL_GPUTexture* ro_tex[4] = {rf_denoised_, gbuf_emis_, out_, gbuf_meta_};
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 4);
-        struct { int32_t w, h, compare_split, pad0; float bloom, exposure, p1, p2; } u{
-            w, h, reframe_.compare_split, 0, reframe_.bloom, reframe_.exposure, 0.0f, 0.0f};
+        SDL_GPUTexture* ro_tex[6] = {rf_denoised_, gbuf_albedo_, gbuf_normal_, gbuf_meta_, gbuf_emis_, out_};
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro_tex, 6);
+        struct {
+            int32_t w, h, rt_w, rt_h;
+            int32_t src_w, src_h, compare_split, mode;
+            float bloom, exposure, p0, p1;
+            float sun_dir[4], sun_col[4], sky_col[4], gnd_col[4];
+        } u{
+            full_w, full_h, rt_w, rt_h, w, h, reframe_.compare_split, reframe_.render_mode,
+            reframe_.bloom, reframe_.exposure, 0.0f, 0.0f,
+            {0.42f, -0.48f, 0.77f, 0.14f},
+            {1.10f, 0.96f, 0.88f, 1.45f},
+            {0.14f, 0.24f, 0.46f, 0.95f},
+            {0.08f, 0.14f, 0.28f, 1.0f}
+        };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
-        SDL_DispatchGPUCompute(pass, gx, gy, 1);
+        SDL_DispatchGPUCompute(pass, full_gx, full_gy, 1);
         SDL_EndGPUComputePass(pass);
     }
     reframe_active_ = true;

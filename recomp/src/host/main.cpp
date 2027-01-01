@@ -490,6 +490,9 @@ struct GpuHost {
         ReFrameConfig cfg;
         cfg.render_mode = st.render_mode;
         cfg.quality = st.rt_quality;
+        cfg.tex_tier = st.tex_tier;
+        cfg.output_res = st.output_res;
+        cfg.widescreen = (st.aspect == 3);
         cfg.auto_pbr = st.pbr_auto_materials;
         cfg.bloom = (float)st.bloom / 100.0f;
         cfg.exposure = (float)st.exposure / 100.0f;
@@ -610,6 +613,8 @@ static int bezel_preview(int argc, char** argv, const char* out_bmp) {
         else if (!std::strcmp(argv[j], "--pad") && j + 1 < argc) { tel.pad_bits = (uint16_t)std::strtoul(argv[++j], nullptr, 16); }
         else if (!std::strcmp(argv[j], "--render-mode") && j + 1 < argc) { st.render_mode = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--rt-quality") && j + 1 < argc) { st.rt_quality = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--tex-tier") && j + 1 < argc) { st.tex_tier = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--output-res") && j + 1 < argc) { st.output_res = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--bloom") && j + 1 < argc) { st.bloom = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--exposure") && j + 1 < argc) { st.exposure = std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--hd-textures")) { st.hd_textures = true; }
@@ -720,6 +725,17 @@ int main(int argc, char** argv) {
             if (!std::strcmp(q, "low") || !std::strcmp(q, "0")) st.rt_quality = 0;
             else if (!std::strcmp(q, "med") || !std::strcmp(q, "medium") || !std::strcmp(q, "1")) st.rt_quality = 1;
             else if (!std::strcmp(q, "high") || !std::strcmp(q, "2")) st.rt_quality = 2;
+        } else if (!std::strcmp(argv[i], "--tex-tier") && i + 1 < argc) {
+            const char* t = argv[++i];
+            if (!std::strcmp(t, "1080p") || !std::strcmp(t, "0")) st.tex_tier = 0;
+            else if (!std::strcmp(t, "2k") || !std::strcmp(t, "1")) st.tex_tier = 1;
+            else if (!std::strcmp(t, "4k") || !std::strcmp(t, "2")) st.tex_tier = 2;
+        } else if (!std::strcmp(argv[i], "--output-res") && i + 1 < argc) {
+            const char* r = argv[++i];
+            if (!std::strcmp(r, "native") || !std::strcmp(r, "0")) st.output_res = 0;
+            else if (!std::strcmp(r, "1080p") || !std::strcmp(r, "1")) st.output_res = 1;
+            else if (!std::strcmp(r, "2k") || !std::strcmp(r, "1440p") || !std::strcmp(r, "2")) st.output_res = 2;
+            else if (!std::strcmp(r, "4k") || !std::strcmp(r, "2160p") || !std::strcmp(r, "3")) st.output_res = 3;
         }
     }
     long frame_no = 0;
@@ -784,6 +800,7 @@ int main(int argc, char** argv) {
         cdda_player.enabled = st.cdda_replace;
         if (!st.cdda_replace) cdda_player.clear();
         tex_pack.enabled = st.hd_textures;
+        tex_pack.set_tier(st.tex_tier);
         const bool want_jp = (st.audio_lang == 0);
         sat->audio_overlay_on = (has_alt_disc && (want_jp != primary_is_undub)) ? 1 : 0;
     };

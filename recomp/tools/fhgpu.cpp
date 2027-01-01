@@ -394,9 +394,9 @@ static int run_demo_scene(SDL_GPUDevice* dev, int scale, const char* out_dir) {
 
 int main(int argc, char** argv) {
     const char *disc_path = nullptr, *bios = nullptr, *out = ".";
-    const char *tex_dir = nullptr, *dump_dir = nullptr, *reframe_in_dir = nullptr;
-    int frames = 600, scale = 1, check = 0, check_every = 1, snap_every = 0, nsnaps = 0, snaps[64];
-    bool fmv_smooth = true, demo_scene = false;
+    const char *tex_dir = nullptr, *dump_dir = nullptr, *reframe_in_dir = nullptr, *load_state = nullptr;
+    int frames = 600, scale = 1, check = 0, check_every = 1, snap_every = 0, snap_from = 0, nsnaps = 0, snaps[64];
+    bool fmv_smooth = true, demo_scene = false, snap_png = false;
     int xbr = 0, crt = 0, crt_w = 0, crt_h = 0;
     ReFrameConfig rf_cfg;
     struct { int from, to; uint16_t bit; } press[64];
@@ -408,6 +408,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--check")) check = 1;
         else if (!std::strcmp(argv[i], "--check-every") && i + 1 < argc) check_every = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--snap-every") && i + 1 < argc) snap_every = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--snap-from") && i + 1 < argc) snap_from = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--snap-png")) snap_png = true;
+        else if (!std::strcmp(argv[i], "--load-state") && i + 1 < argc) load_state = argv[++i];
         else if (!std::strcmp(argv[i], "--snap") && i + 1 < argc && nsnaps < 64) snaps[nsnaps++] = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!std::strcmp(argv[i], "--no-fmv-smooth")) fmv_smooth = false;
@@ -427,6 +430,23 @@ int main(int argc, char** argv) {
             if (!std::strcmp(q, "low") || !std::strcmp(q, "0")) rf_cfg.quality = 0;
             else if (!std::strcmp(q, "med") || !std::strcmp(q, "medium") || !std::strcmp(q, "1")) rf_cfg.quality = 1;
             else if (!std::strcmp(q, "high") || !std::strcmp(q, "2")) rf_cfg.quality = 2;
+        } else if (!std::strcmp(argv[i], "--tex-tier") && i + 1 < argc) {
+            const char* t = argv[++i];
+            if (!std::strcmp(t, "1080p") || !std::strcmp(t, "0")) rf_cfg.tex_tier = 0;
+            else if (!std::strcmp(t, "2k") || !std::strcmp(t, "1")) rf_cfg.tex_tier = 1;
+            else if (!std::strcmp(t, "4k") || !std::strcmp(t, "2")) rf_cfg.tex_tier = 2;
+        } else if (!std::strcmp(argv[i], "--output-res") && i + 1 < argc) {
+            const char* r = argv[++i];
+            if (!std::strcmp(r, "native") || !std::strcmp(r, "0")) rf_cfg.output_res = 0;
+            else if (!std::strcmp(r, "1080p") || !std::strcmp(r, "1")) rf_cfg.output_res = 1;
+            else if (!std::strcmp(r, "2k") || !std::strcmp(r, "1440p") || !std::strcmp(r, "2")) rf_cfg.output_res = 2;
+            else if (!std::strcmp(r, "4k") || !std::strcmp(r, "2160p") || !std::strcmp(r, "3")) rf_cfg.output_res = 3;
+        } else if (!std::strcmp(argv[i], "--widescreen")) {
+            rf_cfg.widescreen = true;
+        } else if (!std::strcmp(argv[i], "--bloom") && i + 1 < argc) {
+            rf_cfg.bloom = (float)std::atof(argv[++i]);
+        } else if (!std::strcmp(argv[i], "--exposure") && i + 1 < argc) {
+            rf_cfg.exposure = (float)std::atof(argv[++i]);
         }
         else if (!std::strcmp(argv[i], "--xbr") && i + 1 < argc) xbr = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--crt") && i + 1 < argc) std::sscanf(argv[++i], "%d:%dx%d", &crt, &crt_w, &crt_h);
@@ -500,6 +520,10 @@ int main(int argc, char** argv) {
     saturn_t* s = saturn_create_ex(&disc, nullptr, bios, err, sizeof err);
     if (!s) { std::fprintf(stderr, "%s\n", err); return 1; }
     if (native_attach(s, NATIVE_ON, err, sizeof err)) std::fprintf(stderr, "interpreter only: %s\n", err);
+    if (load_state && saturn_load_state(s, load_state, err, sizeof err)) {
+        std::fprintf(stderr, "load-state %s: %s\n", load_state, err);
+        return 1;
+    }
 
     GpuVideo gpu;
     if (!gpu.init(dev, scale)) { std::fprintf(stderr, "gpu renderer: %s\n", SDL_GetError()); return 1; }
@@ -507,6 +531,8 @@ int main(int argc, char** argv) {
     TexPack tex_pack;
     if (tex_dir) { tex_pack.pack_dir = tex_dir; tex_pack.enabled = true; }
     if (dump_dir) tex_pack.dump_dir = dump_dir;
+    tex_pack.set_tier(rf_cfg.tex_tier);
+    if (tex_pack.enabled && rf_cfg.render_mode >= 1) tex_pack.preload_pack();
     gpu.set_tex_pack(&tex_pack);
     gpu.set_reframe(rf_cfg);
 
@@ -581,18 +607,27 @@ int main(int argc, char** argv) {
                 bad_frames += bad;
             }
         }
-        bool snap = snap_every && f % snap_every == 0;
+        bool snap = snap_every && f >= snap_from && ((f - snap_from) % snap_every == 0);
         for (int k = 0; k < nsnaps; k++) snap |= snaps[k] == f;
         if (snap && (shown ? gpu.read_texture(shown, pw, ph, pic) : gpu.read_output(pic))) {
+            fs::create_directories(out);
             char p[1200];
-            std::snprintf(p, sizeof p, "%s/g%05d.ppm", out, f);
-            write_ppm(p, pic.data(), shown ? pw : gpu.out_w(), shown ? ph : gpu.out_h());
+            if (snap_png) {
+                std::snprintf(p, sizeof p, "%s/g%05d.png", out, f);
+                write_png_from_xrgb(p, pic.data(), shown ? pw : gpu.out_w(), shown ? ph : gpu.out_h());
+            } else {
+                std::snprintf(p, sizeof p, "%s/g%05d.ppm", out, f);
+                write_ppm(p, pic.data(), shown ? pw : gpu.out_w(), shown ? ph : gpu.out_h());
+            }
         }
         vlog_clear(log);
     }
     const double n = frames > 0 ? frames : 1;
-    std::fprintf(stderr, "frames %d: machine %.2f ms, job preparation %.2f ms, GPU %.2f ms per frame; worst frame %.2f ms\n",
-                 frames, t_machine / n, t_prep / n, t_gpu / n, worst_total);
+    const double avg_total = (t_machine + t_prep + t_gpu) / n;
+    std::fprintf(stderr, "frames %d (%dx%d, RT %dx%d, tier=%s, loaded_tex=%zu): machine %.2f ms, prep %.2f ms, GPU %.2f ms => %.2f ms/frame (%.1f FPS); worst %.2f ms\n",
+                 frames, gpu.out_w(), gpu.out_h(), gpu.rt_w(), gpu.rt_h(), TexPack::tier_name(rf_cfg.tex_tier),
+                 tex_pack.loaded_count(), t_machine / n, t_prep / n, t_gpu / n, avg_total,
+                 avg_total > 0.01 ? 1000.0 / avg_total : 0.0, worst_total);
     std::fprintf(stderr, "most jobs in a frame %zu, tile entries %zu\n", max_jobs, max_entries);
     if (check) std::fprintf(stderr, "check x%d: %ld frames checked, %ld with differences\n", scale, checked, bad_frames);
     gpu.shutdown();

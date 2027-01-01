@@ -1,12 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// ProjectGauntlet Re:Frame — Real-Time PBR, Ray Tracing & Path Tracing compute shader.
-// Includes Cook-Torrance GGX, dramatic rim lighting, real-time glossy ocean planar+RT reflections,
-// ray-traced soft shadows, glossy hull reflections, and 1-2 bounce stochastic Global Illumination.
+// ProjectGauntlet Re:Frame — Adaptive-Resolution Ray Tracing & Path Tracing compute shader.
+// Runs at adaptive RT resolution (e.g. 720x540 even for 4K output!) to maintain >= 60 FPS
+// at 1080p, 2K, and 4K. Outputs decoupled:
+//   RGB = Ray-Traced Glossy Reflections + Path-Traced 1-2 Bounce GI + Dynamic Point Lights
+//   A   = Ray-Traced Directional Sun Soft Shadow Visibility (0.18..1.0)
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(set = 0, binding = 0, rgba16f) uniform readonly image2D GBUF_ALBEDO;
-layout(set = 0, binding = 1, rgba16f) uniform readonly image2D GBUF_NORMAL;
+layout(set = 0, binding = 0, rgba8)   uniform readonly image2D GBUF_ALBEDO;
+layout(set = 0, binding = 1, rgba8)   uniform readonly image2D GBUF_NORMAL;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D GBUF_META;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_EMIS;
 layout(set = 0, binding = 4, rgba8)   uniform readonly image2D SRC_IMG;
@@ -15,11 +17,12 @@ layout(std430, set = 0, binding = 6) readonly buffer GridCellsBuf { uvec2 GRID_C
 layout(std430, set = 0, binding = 7) readonly buffer GridIdxBuf { uint GRID_IDX[]; };
 layout(std430, set = 0, binding = 8) readonly buffer LightsBuf { vec4 LIGHTS[]; };
 
-layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D RADIANCE_OUT;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D RT_LIGHT_OUT;
 
 layout(std140, set = 2, binding = 0) uniform Params {
-    int width, height, render_mode, quality;
-    int num_prims, num_lights, frame_idx, pad0;
+    int rt_w, rt_h, full_w, full_h;
+    int render_mode, quality, num_prims, num_lights;
+    int frame_idx, src_w, src_h, pad0;
     vec4 sun_dir_rad;
     vec4 sun_color_int;
     vec4 sky_color;
@@ -42,10 +45,10 @@ RfLight load_light(uint idx) {
 
 vec3 sample_env(vec3 dir) {
     float t = clamp(0.5 - 0.5 * dir.y, 0.0, 1.0);
-    vec3 horizon = vec3(0.32, 0.52, 0.85);
+    vec3 horizon = vec3(0.30, 0.52, 0.80);
     vec3 env = mix(ground_color.rgb, mix(horizon, sky_color.rgb, smoothstep(0.15, 0.85, t)), t);
     float sun_dot = max(dot(dir, sun_dir_rad.xyz), 0.0);
-    env += sun_color_int.rgb * (pow(sun_dot, 48.0) * 2.4 + pow(sun_dot, 6.0) * 0.25);
+    env += sun_color_int.rgb * (pow(sun_dot, 42.0) * 1.8 + pow(sun_dot, 6.0) * 0.22);
     return env;
 }
 
@@ -74,7 +77,7 @@ bool trace_scene(vec3 ro, vec3 rd, float t_min, float t_max, int ignore_prim, in
 
     for (int step = 0; step < max_steps; step++) {
         uvec2 cell = GRID_CELLS[gy * RF_GRID_W + gx];
-        uint cnt = min(cell.y, 24u);
+        uint cnt = min(cell.y, 18u);
         for (uint k = 0u; k < cnt; k++) {
             uint pi = GRID_IDX[cell.x + k];
             if (int(pi) == ignore_prim || pi >= uint(num_prims)) continue;
@@ -105,79 +108,78 @@ bool trace_scene(vec3 ro, vec3 rd, float t_min, float t_max, int ignore_prim, in
 
 float trace_shadow(vec3 ro, vec3 rd, float t_max, int ignore_prim, int max_steps) {
     float ht; int hp; vec2 huv;
-    if (!trace_scene(ro, rd, 0.012, t_max, ignore_prim, max_steps, ht, hp, huv)) return 1.0;
+    if (!trace_scene(ro, rd, 0.014, t_max, ignore_prim, max_steps, ht, hp, huv)) return 1.0;
     RfPrim pr = load_prim(uint(hp));
-    if ((pr.flags & RF_FLAG_EMISSIVE) != 0u) return 0.90;
-    if ((pr.flags & RF_FLAG_HALF_TRANS) != 0u) return 0.65;
-    return 0.10;
+    if ((pr.flags & RF_FLAG_EMISSIVE) != 0u) return 0.92;
+    if ((pr.flags & RF_FLAG_HALF_TRANS) != 0u) return 0.72;
+    return 0.22;
 }
 
 vec3 shade_hit(RfPrim pr, vec3 hit_pos, vec3 V_ray) {
-    ivec2 hpix = clamp(ivec2(hit_pos.xy * vec2(float(width), float(height))),
-                       ivec2(0), ivec2(width - 1, height - 1));
+    ivec2 hpix = clamp(ivec2(hit_pos.xy * vec2(float(src_w), float(src_h))),
+                       ivec2(0), ivec2(src_w - 1, src_h - 1));
     vec3 scr_alb = srgb_to_lin(imageLoad(SRC_IMG, hpix).rgb);
-    vec3 alb = mix(pr.color, scr_alb, 0.72);
+    vec3 alb = mix(pr.color, scr_alb, 0.75);
     vec3 N = normalize(pr.normal);
-    vec3 rad = alb * (mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * 0.65);
+    vec3 rad = alb * (mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * 0.55);
     rad += eval_pbr(N, V_ray, sun_dir_rad.xyz, alb, pr.roughness, pr.metallic) * sun_color_int.rgb * sun_color_int.w;
     if ((pr.flags & RF_FLAG_EMISSIVE) != 0u || pr.emissive > 0.25) {
-        rad += alb * max(pr.emissive, 1.0) * 1.5;
+        rad += alb * max(pr.emissive, 1.0) * 1.4;
     }
     return rad;
 }
 
 void main() {
-    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
-    if (pix.x >= width || pix.y >= height) return;
+    ivec2 rpix = ivec2(gl_GlobalInvocationID.xy);
+    if (rpix.x >= rt_w || rpix.y >= rt_h) return;
 
-    vec4 g_alb  = imageLoad(GBUF_ALBEDO, pix);
-    vec4 g_norm = imageLoad(GBUF_NORMAL, pix);
-    vec4 g_meta = imageLoad(GBUF_META, pix);
-    vec4 g_emis = imageLoad(GBUF_EMIS, pix);
+    vec2 uv = (vec2(rpix) + 0.5) / vec2(float(rt_w), float(rt_h));
+    ivec2 fpix = clamp(ivec2(uv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
 
-    vec3 albedo = g_alb.rgb;
-    float metallic = g_alb.a;
-    vec3 N = normalize(g_norm.xyz);
-    float roughness = clamp(g_norm.a, 0.06, 0.96);
-    float z_depth = g_meta.x;
+    vec4 g_alb  = imageLoad(GBUF_ALBEDO, fpix);
+    vec4 g_norm = imageLoad(GBUF_NORMAL, fpix);
+    vec4 g_meta = imageLoad(GBUF_META, fpix);
+
     uint flags = uint(g_meta.z + 0.5);
-    int self_prim = int(round(g_meta.w));
-    vec3 emissive = g_emis.rgb;
-    float ao = g_emis.a;
-
     if ((flags & RF_FLAG_UI) != 0u) {
-        imageStore(RADIANCE_OUT, pix, vec4(albedo, 1.0));
+        imageStore(RT_LIGHT_OUT, rpix, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
-    vec2 uv = (vec2(pix) + 0.5) / vec2(float(width), float(height));
+    vec3 albedo = srgb_to_lin(g_alb.rgb);
+    float metallic = g_alb.a;
+    vec3 N = normalize(g_norm.xyz * 2.0 - 1.0);
+    float roughness = clamp(g_norm.a, 0.06, 0.96);
+    float z_depth = g_meta.x;
+    int self_prim = int(round(g_meta.w));
+
     vec3 P = vec3(uv.x, uv.y, z_depth);
-    vec3 V = normalize(vec3((0.5 - uv.x) * 0.30, (0.5 - uv.y) * 0.30, 1.0));
+    vec3 V = normalize(vec3((0.5 - uv.x) * 0.28, (0.5 - uv.y) * 0.28, 1.0));
     if (dot(N, V) < 0.0) N = -N;
 
-    uint seed = pcg_hash(uint(pix.x) + uint(pix.y) * 4099u + uint(frame_idx) * 2654435761u);
-    int ray_steps = (quality == 0) ? 10 : ((quality == 1) ? 16 : 24);
-    bool is_water = ((flags & RF_FLAG_FLAT_POLY) != 0u && self_prim < 0);
+    uint seed = pcg_hash(uint(rpix.x) + uint(rpix.y) * 4099u + uint(frame_idx) * 2654435761u);
+    int ray_steps = (quality == 0) ? 8 : ((quality == 1) ? 12 : 18);
+    bool is_water = (flags & RF_FLAG_WATER_BG) != 0u;
 
-    // 1. Directional key light (with Ray-Traced soft shadows in modes 2 & 3)
+    // 1. Directional Sun Ray-Traced Soft Shadow (stored in A)
+    // Distant sky clouds (z_depth > 0.94 && !is_water) never receive foreground drop shadows!
     vec3 L_sun = normalize(sun_dir_rad.xyz);
     float sun_vis = 1.0;
-    if (render_mode >= 2 && num_prims > 0) {
+    if (render_mode >= 2 && num_prims > 0 && (z_depth < 0.94 || is_water)) {
         int s_samples = (quality >= 2) ? 2 : 1;
-        float vis_acc = 0.0;
+        float acc = 0.0;
         for (int s = 0; s < s_samples; s++) {
             float r1 = (rand01(seed) - 0.5) * sun_dir_rad.w;
             float r2 = (rand01(seed) - 0.5) * sun_dir_rad.w;
             vec3 sdir = normalize(vec3(L_sun.x + r1, L_sun.y + r2, -abs(L_sun.z)));
-            vis_acc += trace_shadow(P + N * 0.008, sdir, 0.85, self_prim, ray_steps);
+            acc += trace_shadow(P + N * 0.008, sdir, 0.85, self_prim, ray_steps);
         }
-        sun_vis = vis_acc / float(s_samples);
+        sun_vis = acc / float(s_samples);
     }
 
-    vec3 Lo = eval_pbr(N, V, L_sun, albedo, roughness, metallic) * sun_color_int.rgb * (sun_color_int.w * 1.35) * sun_vis;
-
-    // 2. Dynamic point lights (lasers, plasma wake, explosions, Over Weapon, boss cores)
-    int max_l = min(num_lights, 32);
+    // 2. Dynamic Point Lights (lasers, explosions, Over Weapon, boss cores)
+    vec3 indirect = vec3(0.0);
+    int max_l = min(num_lights, 24);
     for (int i = 0; i < max_l; i++) {
         RfLight L = load_light(uint(i));
         vec3 toL = L.pos - P;
@@ -185,74 +187,59 @@ void main() {
         if (dist > L.radius || dist < 1e-4) continue;
         vec3 Ldir = toL / dist;
         float atten = 1.0 - smoothstep(0.0, L.radius, dist);
-        atten = (atten * atten) / (dist * dist * 6.5 + 0.08);
+        atten = (atten * atten) / (dist * dist * 8.0 + 0.10);
         vec3 Lshade = normalize(vec3(Ldir.x, Ldir.y, abs(Ldir.z) + 0.28));
         float lvis = 1.0;
-        if (render_mode >= 2 && num_prims > 0 && i < 4 && L.intensity > 0.9 && quality >= 1) {
+        if (render_mode >= 2 && num_prims > 0 && i < 3 && L.intensity > 0.9 && quality >= 1) {
             lvis = trace_shadow(P + N * 0.006, Ldir, dist - 0.015, self_prim, ray_steps / 2);
         }
-        Lo += eval_pbr(N, V, Lshade, albedo, roughness, metallic) * L.color * (L.intensity * 1.45 * atten * lvis);
+        indirect += eval_pbr(N, V, Lshade, albedo, roughness, metallic) * L.color * (L.intensity * 1.25 * atten * lvis);
     }
 
-    // 3. PBR Fresnel environment + dramatic metallic rim lighting
+    // 3. Ray-Traced Glossy Specular Reflections (Ocean planar+RT & Metallic Hulls)
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
     float NdotV = max(dot(N, V), 0.0);
-    vec3 F_env = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 4.0);
-    vec3 kD_env = (vec3(1.0) - F_env) * (1.0 - metallic);
-    vec3 env_diff = mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * sky_color.w;
-
+    vec3 F_env = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 4.5);
     vec3 R_dir = reflect(-V, N);
     vec3 env_spec = sample_env(R_dir) * (1.0 - roughness * 0.55);
 
-    // 4. Ray-Traced Glossy Reflections + Real-Time Ocean Planar Mirror Reflections (Modes 2 & 3)
     if (render_mode >= 2) {
         if (is_water) {
-            // Mirror-reflect the scene above the horizon (y ~ 0.49) perturbed by wave normals!
-            float horizon = 0.49;
+            // Real-time wave-perturbed planar + RT reflection of sky, clouds, 3D ships, boss & explosions!
+            float horizon = 0.58;
             float dy_w = max(0.0, uv.y - horizon);
-            vec2 ruv = vec2(uv.x + N.x * 0.045, clamp(horizon - dy_w * 0.95 + N.y * 0.035, 0.06, horizon - 0.005));
-            ivec2 rpix = clamp(ivec2(ruv * vec2(float(width), float(height))), ivec2(0), ivec2(width - 1, height - 1));
-            uint rflags = uint(imageLoad(GBUF_META, rpix).z + 0.5);
-            bool skip_hud_refl = ((rflags & RF_FLAG_UI) != 0u) || (ruv.y < 0.13) || (ruv.x < 0.26 && ruv.y < 0.30);
-            vec3 refl_lin = skip_hud_refl
+            vec2 ruv = vec2(uv.x + N.x * 0.032, clamp(horizon - dy_w * 0.85 + N.y * 0.025, 0.10, horizon - 0.005));
+            ivec2 m_fpix = clamp(ivec2(ruv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
+            uint m_flags = uint(imageLoad(GBUF_META, m_fpix).z + 0.5);
+            bool skip_hud = ((m_flags & RF_FLAG_UI) != 0u) || (ruv.y < 0.14) || (ruv.x < 0.27 && ruv.y < 0.34);
+            vec3 refl = skip_hud
                 ? sample_env(R_dir)
-                : (srgb_to_lin(imageLoad(SRC_IMG, rpix).rgb) * 1.15 + imageLoad(GBUF_EMIS, rpix).rgb * 0.85);
-            // Water Fresnel increases toward horizon & grazing wave angles
-            float fresnel = clamp(0.28 + 0.62 * pow(1.0 - dy_w * 1.5, 2.0) + abs(N.x) * 0.45, 0.25, 0.92);
-            env_spec = mix(env_spec, refl_lin, fresnel);
-        } else if (metallic > 0.15 || roughness < 0.48) {
+                : (srgb_to_lin(imageLoad(GBUF_ALBEDO, m_fpix).rgb) * 0.95 + imageLoad(GBUF_EMIS, m_fpix).rgb * 1.15);
+            // Glinting solar specular shimmer across ocean waves
+            float sun_glint = pow(max(dot(R_dir, L_sun), 0.0), 48.0) * 1.85;
+            float fresnel = clamp(0.28 + 0.56 * pow(1.0 - clamp(dy_w * 1.8, 0.0, 1.0), 2.0) + abs(N.x) * 0.30, 0.24, 0.88);
+            env_spec = mix(env_spec, refl, fresnel) + sun_color_int.rgb * sun_glint;
+        } else if (metallic > 0.18 || roughness < 0.45) {
             vec3 rT, rB;
             make_basis(R_dir, rT, rB);
-            float jitter = roughness * roughness * 0.28;
+            float jitter = roughness * roughness * 0.25;
             vec3 rdir = normalize(R_dir + (rT * (rand01(seed) - 0.5) + rB * (rand01(seed) - 0.5)) * jitter);
             vec3 r_trace = normalize(vec3(rdir.x, rdir.y, -abs(rdir.z) * 0.65));
             float ht; int hp; vec2 huv;
-            if (trace_scene(P + N * 0.008, r_trace, 0.015, 0.65, self_prim, ray_steps, ht, hp, huv)) {
+            if (trace_scene(P + N * 0.008, r_trace, 0.015, 0.60, self_prim, ray_steps, ht, hp, huv)) {
                 RfPrim hpr = load_prim(uint(hp));
                 vec3 hpos = P + r_trace * ht;
-                vec3 refl_rad = shade_hit(hpr, hpos, -r_trace);
-                env_spec = mix(env_spec, refl_rad, clamp(1.0 - roughness * 0.65, 0.35, 0.94));
-            } else {
-                // Screen-space glossy reflection fallback onto metallic hulls (catches lasers & sky!)
-                vec2 ssuv = clamp(uv + R_dir.xy * 0.12, vec2(0.02), vec2(0.98));
-                ivec2 sspix = ivec2(ssuv * vec2(float(width), float(height)));
-                vec3 ss_rad = srgb_to_lin(imageLoad(SRC_IMG, sspix).rgb) + imageLoad(GBUF_EMIS, sspix).rgb * 0.55;
-                env_spec = mix(env_spec, ss_rad, 0.55 * (1.0 - roughness));
+                env_spec = mix(env_spec, shade_hit(hpr, hpos, -r_trace), clamp(1.0 - roughness * 0.65, 0.35, 0.92));
             }
         }
     }
+    indirect += F_env * env_spec * (is_water ? 1.10 : 0.95);
 
-    // Crisp sci-fi atmospheric rim light on metallic 3D hulls
-    if (metallic > 0.50) {
-        float rim = pow(1.0 - NdotV, 3.0);
-        Lo += vec3(0.28, 0.78, 1.15) * rim * (0.45 + 0.55 * sun_vis);
-    }
-
-    // 5. Path-Traced Global Illumination (Mode 3: 1-2 stochastic diffuse/glossy bounces + emissive bounce)
-    vec3 gi = vec3(0.0);
+    // 4. Path-Traced Global Illumination (Mode 3: 1-2 stochastic diffuse/glossy bounces!)
     if (render_mode >= 3) {
         int bounces = (quality >= 2) ? 2 : 1;
-        vec3 throughput = albedo * (1.0 - metallic * 0.45);
+        vec3 gi = vec3(0.0);
+        vec3 throughput = albedo * (1.0 - metallic * 0.50);
         vec3 cur_p = P + N * 0.008;
         vec3 cur_n = N;
         int cur_ignore = self_prim;
@@ -260,34 +247,25 @@ void main() {
             vec3 bdir = sample_cosine_hemisphere(cur_n, rand01(seed), rand01(seed));
             vec3 b_trace = normalize(vec3(bdir.x, bdir.y, (bdir.z > 0.5 ? -0.35 : 0.35)));
             float ht; int hp; vec2 huv;
-            if (trace_scene(cur_p, b_trace, 0.015, 0.55, cur_ignore, ray_steps, ht, hp, huv)) {
+            if (trace_scene(cur_p, b_trace, 0.015, 0.50, cur_ignore, ray_steps, ht, hp, huv)) {
                 RfPrim hpr = load_prim(uint(hp));
                 vec3 hpos = cur_p + b_trace * ht;
-                vec3 hit_rad = shade_hit(hpr, hpos, -b_trace);
-                gi += throughput * hit_rad * 0.95;
-                throughput *= mix(hpr.color, vec3(0.6), 0.35) * 0.55;
+                gi += throughput * shade_hit(hpr, hpos, -b_trace) * 0.78;
+                throughput *= mix(hpr.color, vec3(0.55), 0.35) * 0.50;
                 cur_p = hpos + normalize(hpr.normal) * 0.008;
                 cur_n = normalize(hpr.normal);
                 cur_ignore = hp;
             } else {
-                // Screen-space indirect emissive bounce (lasers/explosions color nearby hulls & ocean!)
-                vec2 buv = clamp(uv + bdir.xy * (0.10 + 0.14 * rand01(seed)), vec2(0.02), vec2(0.98));
-                ivec2 bpix = ivec2(buv * vec2(float(width), float(height)));
-                vec3 b_emis = imageLoad(GBUF_EMIS, bpix).rgb;
-                vec3 b_col = srgb_to_lin(imageLoad(SRC_IMG, bpix).rgb) * 0.35 + b_emis * 0.85;
-                gi += throughput * (b_col + sample_env(bdir) * 0.45);
+                // Collect sky/ocean/emissive bounce from screen neighborhood
+                vec2 buv = clamp(uv + bdir.xy * (0.09 + 0.12 * rand01(seed)), vec2(0.02), vec2(0.98));
+                ivec2 b_fpix = ivec2(buv * vec2(float(full_w), float(full_h)));
+                vec3 b_emis = imageLoad(GBUF_EMIS, b_fpix).rgb;
+                gi += throughput * (b_emis * 0.75 + sample_env(bdir) * 0.48);
                 break;
             }
         }
-        Lo += gi * ao * 0.90;
-        Lo += kD_env * albedo * env_diff * ao * 0.45 + F_env * env_spec * ao * (is_water ? 1.25 : 1.15);
-    } else {
-        Lo += kD_env * albedo * env_diff * ao * 0.85 + F_env * env_spec * ao * (is_water ? 1.15 : 1.0);
+        indirect += gi * 0.75;
     }
 
-    // 6. Add self-emission
-    Lo += emissive;
-    Lo = max(Lo, albedo * 0.05);
-
-    imageStore(RADIANCE_OUT, pix, vec4(Lo, 1.0));
+    imageStore(RT_LIGHT_OUT, rpix, vec4(indirect, sun_vis));
 }

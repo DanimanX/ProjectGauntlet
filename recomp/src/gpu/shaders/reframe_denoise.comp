@@ -1,46 +1,52 @@
 #version 450
-// ProjectGauntlet Re:Frame — Temporal Accumulation & Edge-Aware Spatial Denoiser (SVGF-lite).
+// ProjectGauntlet Re:Frame — Adaptive-Resolution SVGF-lite Temporal + 5x5 À-Trous Denoiser.
+// Denoises both indirect GI/reflections (RGB) and ray-traced soft shadow visibility (A).
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RAD_IN;
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D HIST_IN;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D GBUF_NORMAL;
+layout(set = 0, binding = 2, rgba8)   uniform readonly image2D GBUF_NORMAL;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;
 
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D DENOISED_OUT;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D HIST_OUT;
 
 layout(std140, set = 2, binding = 0) uniform Params {
-    int width, height, frame_idx, render_mode;
-    float temporal_alpha, spatial_strength, pad0, pad1;
+    int rt_w, rt_h, full_w, full_h;
+    int frame_idx, render_mode, pad0, pad1;
+    float temporal_alpha, spatial_strength, pad2, pad3;
 };
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-void main() {
-    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
-    if (pix.x >= width || pix.y >= height) return;
+ivec2 to_full(ivec2 rp) {
+    vec2 uv = (vec2(rp) + 0.5) / vec2(float(rt_w), float(rt_h));
+    return clamp(ivec2(uv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
+}
 
-    vec4 cur = imageLoad(RAD_IN, pix);
-    vec4 meta = imageLoad(GBUF_META, pix);
+void main() {
+    ivec2 rpix = ivec2(gl_GlobalInvocationID.xy);
+    if (rpix.x >= rt_w || rpix.y >= rt_h) return;
+
+    vec4 cur = imageLoad(RAD_IN, rpix);
+    ivec2 fpix = to_full(rpix);
+    vec4 meta = imageLoad(GBUF_META, fpix);
     uint flags = uint(meta.z + 0.5);
 
-    // UI / HUD or HD PBR (noise-free) bypasses stochastic denoising
     if ((flags & 1u) != 0u || render_mode <= 1) {
-        imageStore(DENOISED_OUT, pix, cur);
-        imageStore(HIST_OUT, pix, cur);
+        imageStore(DENOISED_OUT, rpix, cur);
+        imageStore(HIST_OUT, rpix, cur);
         return;
     }
 
-    vec3 c_norm = normalize(imageLoad(GBUF_NORMAL, pix).xyz);
+    vec3 c_norm = normalize(imageLoad(GBUF_NORMAL, fpix).xyz * 2.0 - 1.0);
     float c_z = meta.x;
     float c_lum = luma(cur.rgb);
 
-    // Edge-aware 5x5 À-Trous spatial filter + neighborhood variance bounds for temporal clamping
-    vec3 sum = cur.rgb;
+    vec4 sum = cur;
     float wsum = 1.0;
-    vec3 m1 = cur.rgb;
-    vec3 m2 = cur.rgb * cur.rgb;
+    vec4 m1 = cur;
+    vec4 m2 = cur * cur;
     float count = 1.0;
 
     int step_sz = (render_mode >= 3) ? 2 : 1;
@@ -49,12 +55,13 @@ void main() {
     for (int dy = -2; dy <= 2; dy++) {
         for (int dx = -2; dx <= 2; dx++) {
             if (dx == 0 && dy == 0) continue;
-            ivec2 q = clamp(pix + ivec2(dx * step_sz, dy * step_sz), ivec2(0), ivec2(width - 1, height - 1));
-            vec4 q_meta = imageLoad(GBUF_META, q);
-            if ((uint(q_meta.z + 0.5) & 1u) != 0u) continue; // never bleed across UI boundary
+            ivec2 q = clamp(rpix + ivec2(dx * step_sz, dy * step_sz), ivec2(0), ivec2(rt_w - 1, rt_h - 1));
+            ivec2 qf = to_full(q);
+            vec4 q_meta = imageLoad(GBUF_META, qf);
+            if ((uint(q_meta.z + 0.5) & 1u) != 0u) continue;
 
-            vec3 q_rad = imageLoad(RAD_IN, q).rgb;
-            vec3 q_norm = normalize(imageLoad(GBUF_NORMAL, q).xyz);
+            vec4 q_rad = imageLoad(RAD_IN, q);
+            vec3 q_norm = normalize(imageLoad(GBUF_NORMAL, qf).xyz * 2.0 - 1.0);
             float q_z = q_meta.x;
 
             if (abs(dx) <= 1 && abs(dy) <= 1) {
@@ -64,26 +71,24 @@ void main() {
             }
 
             float w_k = kW[dx + 2] * kW[dy + 2];
-            float w_n = pow(max(dot(c_norm, q_norm), 0.0), 12.0);
-            float w_z = exp(-abs(c_z - q_z) * 35.0);
-            float w_l = exp(-abs(c_lum - luma(q_rad)) / (0.45 + c_lum * 0.75));
+            float w_n = pow(max(dot(c_norm, q_norm), 0.0), 10.0);
+            float w_z = exp(-abs(c_z - q_z) * 30.0);
+            float w_l = exp(-abs(c_lum - luma(q_rad.rgb)) / (0.45 + c_lum * 0.75));
             float w = w_k * w_n * w_z * w_l * spatial_strength;
             sum += q_rad * w;
             wsum += w;
         }
     }
 
-    vec3 spatial = sum / max(wsum, 1e-4);
+    vec4 spatial = sum / max(wsum, 1e-4);
+    vec4 mean = m1 / count;
+    vec4 stddev = sqrt(max(m2 / count - mean * mean, vec4(0.0)));
+    vec4 hist = imageLoad(HIST_IN, rpix);
+    vec4 clamped_hist = clamp(hist, max(vec4(0.0), mean - stddev * 1.4), mean + stddev * 1.4);
 
-    // Variance-guided neighborhood clamp on temporal history (prevents ghosting on fast bullets)
-    vec3 mean = m1 / count;
-    vec3 stddev = sqrt(max(m2 / count - mean * mean, vec3(0.0)));
-    vec3 hist = imageLoad(HIST_IN, pix).rgb;
-    vec3 clamped_hist = clamp(hist, max(vec3(0.0), mean - stddev * 1.35), mean + stddev * 1.35);
+    float alpha = (frame_idx <= 1) ? 1.0 : clamp(temporal_alpha, 0.20, 1.0);
+    vec4 out_rad = mix(clamped_hist, spatial, alpha);
 
-    float alpha = (frame_idx <= 1) ? 1.0 : clamp(temporal_alpha, 0.15, 1.0);
-    vec3 out_rad = mix(clamped_hist, spatial, alpha);
-
-    imageStore(DENOISED_OUT, pix, vec4(out_rad, 1.0));
-    imageStore(HIST_OUT, pix, vec4(out_rad, 1.0));
+    imageStore(DENOISED_OUT, rpix, out_rad);
+    imageStore(HIST_OUT, rpix, out_rad);
 }
