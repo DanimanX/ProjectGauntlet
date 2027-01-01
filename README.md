@@ -29,6 +29,36 @@
   <sub>In-app configuration menu (VIDEO, AUDIO, BEZEL, INPUT, SYSTEM) over live Stage 1 boss combat.</sub>
 </div>
 
+---
+
+## Re:Frame Next-Gen GPU Pipeline (HD PBR, Ray Tracing & Path Tracing)
+
+<div align="center">
+  <img src="assets/reframe_before_after.gif" alt="ProjectGauntlet Re:Frame Before vs After Path Tracing wipe on Stage 1 Deep Purple boss" width="760" />
+
+  <sub>Live Before / After wipe comparing <strong>Original 1997 Saturn</strong> vs <strong>Re:Frame Path Tracing</strong> (Cook-Torrance PBR, 2-bounce Global Illumination, SVGF-lite denoising, and emissive bloom) on Stage 1 Deep Purple. Press <strong><code>F8</code></strong> to toggle Original vs Next-Gen or <strong><code>F9</code></strong> to cycle modes live.</sub>
+
+  <br/><br/>
+
+  <img src="assets/reframe_modes_showcase.png" alt="ProjectGauntlet Re:Frame 4-mode comparison: Original, HD PBR, Ray Tracing, Path Tracing + Custom HD PBR Pack" width="840" />
+
+  <sub>4-mode GPU compute comparison (Vulkan SPIR-V &amp; Apple Metal MSL) with custom 128×128 HD PBR riveted armor texture pack split-screen inset.</sub>
+
+  <br/><br/>
+
+  <img src="assets/reframe_menu_video.png" alt="ProjectGauntlet new VIDEO menu with Render Mode, RT/PT Quality, PBR Auto-Mat, Bloom, Exposure, and HD Textures" width="760" />
+
+  <sub>Updated <code>VIDEO</code> tab with live controls for Render Mode (<code>Original</code> / <code>HD PBR</code> / <code>Ray Tracing</code> / <code>Path Tracing</code>), RT/PT Quality, PBR Auto-Materials, Bloom/Glow, Exposure, and Per-Sprite HD PBR Texture Packs.</sub>
+
+  <br/><br/>
+
+  **🎬 [Watch the 1080p Before &amp; After Next-Gen Trailer (`assets/reframe_trailer.mp4`)](assets/reframe_trailer.mp4)**
+</div>
+
+- **Per-Primitive HD PBR Texture Packs (`textures/`)**: VDP1 sprites and 3D polygons are individually hashed (FNV-1a over VRAM + CRAM) and packed into a 4-layer GPU PBR atlas (`<hash>.png` / `_albedo.png`, `_normal.png`, `_roughness.png`, `_metallic.png`, `_emissive.png` + `textures/materials.ini`). Use `--dump-textures DIR` to export unique RGBA PNG sprites with a `manifest.csv` index.
+- **Automatic PBR Material Classifier & Procedural Normals**: Even without custom packs, metallic hulls, glowing plasma lasers, explosions, and reflective surfaces are classified automatically with synthesized Sobel normal maps and dynamic point light extraction.
+- **Cross-Platform Compute Pipeline**: Runs natively on **Vulkan SPIR-V** (Linux/Windows) and **Apple Metal MSL** (macOS) via SDL3 `SDL_GPU`, while keeping 1× Original mode **100% bit-exact** (`fhgpu --check` / `fhgpu --demo-scene`) and `--software-video` fallback intact.
+
 Static decompilation and native PC static recompilation workspace for **Thunder Force V**
 on the **Sega Saturn** (Dual Hitachi SH-2, big-endian, 1997, Technosoft).
 

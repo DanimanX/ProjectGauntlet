@@ -12,6 +12,11 @@ struct Settings {
     std::string bios;              // the user's own Saturn BIOS ROM; empty = look for one (see find_bios), "hle" = built-in
     int window_scale = 3;          // initial window height = 240 * window_scale
     int render_scale = 1;          // internal resolution multiplier 1..8 (GPU video: VDP1/VDP2 redrawn at N x)
+    int render_mode = 0;           // 0 = Original, 1 = HD PBR, 2 = Ray Tracing, 3 = Path Tracing
+    int rt_quality = 1;            // 0 = Low, 1 = Medium, 2 = High
+    bool pbr_auto_materials = true;// heuristic PBR materials + procedural normal/roughness
+    int bloom = 50;                // 0..100 % emissive & highlight bloom
+    int exposure = 100;            // 50..200 % exposure (0.5x..2.0x)
     int aspect = 0;                // 0 = 4:3 (with 16:9 bezel), 1 = integer, 2 = full screen (fill), 3 = 16:9 widescreen
     bool linear = false;
     bool show_fps = false;
@@ -88,6 +93,11 @@ struct Settings {
             else if (k == "bios") bios = v;
             else if (k == "window_scale") window_scale = iv;
             else if (k == "render_scale") render_scale = iv;
+            else if (k == "render_mode") render_mode = iv;
+            else if (k == "rt_quality") rt_quality = iv;
+            else if (k == "pbr_auto_materials") pbr_auto_materials = iv != 0;
+            else if (k == "bloom") bloom = iv;
+            else if (k == "exposure") exposure = iv;
             else if (k == "aspect") aspect = iv;
             else if (k == "linear") linear = iv != 0;
             else if (k == "show_fps") show_fps = iv != 0;
@@ -118,6 +128,10 @@ struct Settings {
         }
         std::fclose(f);
         render_scale = clampi(render_scale, 1, 8, 1);
+        render_mode = clampi(render_mode, 0, 3, 0);
+        rt_quality = clampi(rt_quality, 0, 2, 1);
+        bloom = clampi(bloom, 0, 100, 50);
+        exposure = clampi(exposure, 50, 200, 100);
         window_scale = clampi(window_scale, 1, 8, 3);
         volume = clampi(volume, 0, 100, 100);
         boost_db = clampi(boost_db, 0, 24, 12);
@@ -133,12 +147,16 @@ struct Settings {
         if (!f) return;
         std::fprintf(f,
             "# ProjectGauntlet (Thunder Force V recomp) settings\n"
-            "disc=%s\nalt_disc=%s\nbios=%s\nwindow_scale=%d\nrender_scale=%d\naspect=%d\nlinear=%d\nshow_fps=%d\nfullscreen=%d\n"
+            "disc=%s\nalt_disc=%s\nbios=%s\nwindow_scale=%d\nrender_scale=%d\n"
+            "render_mode=%d\nrt_quality=%d\npbr_auto_materials=%d\nbloom=%d\nexposure=%d\n"
+            "aspect=%d\nlinear=%d\nshow_fps=%d\nfullscreen=%d\n"
             "volume=%d\nboost_db=%d\naudio_remaster=%d\ncdda_replace=%d\n"
             "audio_lang=%d\ntext_lang=%d\nsubtitles=%d\n"
             "hd_textures=%d\nfmv_upscale=%d\nfast_cd=%d\n"
             "bezel=%d\nbezel_anim=%d\nbezel_hud=%d\nscanlines=%d\ntouch_controls=%d\ntouch_opacity=%d\nrenderer=%s\n",
-            disc.c_str(), alt_disc.c_str(), bios.c_str(), window_scale, render_scale, aspect, linear, show_fps, fullscreen,
+            disc.c_str(), alt_disc.c_str(), bios.c_str(), window_scale, render_scale,
+            render_mode, rt_quality, pbr_auto_materials, bloom, exposure,
+            aspect, linear, show_fps, fullscreen,
             volume, boost_db, audio_remaster, cdda_replace,
             audio_lang, text_lang, subtitles,
             hd_textures, fmv_upscale, fast_cd,

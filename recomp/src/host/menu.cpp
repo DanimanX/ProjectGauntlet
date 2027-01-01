@@ -6,7 +6,7 @@
 
 int MenuUI::item_count(int t) const {
     switch (t) {
-    case 0: return 7;   // VIDEO: HD textures, scale, FMV upscale, aspect, filter, fullscreen, FPS
+    case 0: return 12;  // VIDEO: render mode, quality, auto-PBR, bloom, exposure, HD tex, scale, FMV, aspect, filter, fullscreen, FPS
     case 1: return 4;   // AUDIO: engine, volume, boost, CD music
     case 2: return 4;   // BEZEL: bezel, animation, telemetry, scanlines
     case 3: return SB_COUNT + 3;   // INPUT: touch pad toggle, opacity, one row per Saturn button, reset bindings
@@ -38,13 +38,18 @@ MenuAction MenuUI::handle_key(SDL_Keycode k, Settings& st) {
     const bool enter = k == SDLK_RETURN;
 
     if (tab == 0) {
-        if (sel == 0) { st.hd_textures = !st.hd_textures; act.video_changed = true; }
-        else if (sel == 1) { st.render_scale = (st.render_scale - 1 + step + 8) % 8 + 1; act.video_changed = true; }
-        else if (sel == 2) st.fmv_upscale = !st.fmv_upscale;
-        else if (sel == 3) st.aspect = (st.aspect + step + 4) % 4;
-        else if (sel == 4) st.linear = !st.linear;
-        else if (sel == 5) { st.fullscreen = !st.fullscreen; act.toggle_fullscreen = true; }
-        else if (sel == 6) st.show_fps = !st.show_fps;
+        if (sel == 0) { st.render_mode = (st.render_mode + step + 4) % 4; act.video_changed = true; }
+        else if (sel == 1) { st.rt_quality = (st.rt_quality + step + 3) % 3; act.video_changed = true; }
+        else if (sel == 2) { st.pbr_auto_materials = !st.pbr_auto_materials; act.video_changed = true; }
+        else if (sel == 3) { st.bloom = SDL_clamp(st.bloom + (enter ? 10 : step * 10), 0, 100); act.video_changed = true; }
+        else if (sel == 4) { st.exposure = SDL_clamp(st.exposure + (enter ? 10 : step * 10), 50, 200); act.video_changed = true; }
+        else if (sel == 5) { st.hd_textures = !st.hd_textures; act.video_changed = true; act.machine_changed = true; }
+        else if (sel == 6) { st.render_scale = (st.render_scale - 1 + step + 8) % 8 + 1; act.video_changed = true; }
+        else if (sel == 7) { st.fmv_upscale = !st.fmv_upscale; act.video_changed = true; }
+        else if (sel == 8) st.aspect = (st.aspect + step + 4) % 4;
+        else if (sel == 9) st.linear = !st.linear;
+        else if (sel == 10) { st.fullscreen = !st.fullscreen; act.toggle_fullscreen = true; }
+        else if (sel == 11) st.show_fps = !st.show_fps;
     } else if (tab == 1) {
         if (sel == 0) st.audio_remaster = !st.audio_remaster;
         else if (sel == 1) st.volume = SDL_clamp(st.volume + (enter ? 0 : step * 10), 0, 100);
@@ -98,15 +103,17 @@ MenuAction MenuUI::handle_tap(float nx, float ny, int ow, int oh, Settings& st) 
 
     // Row hit test
     const int n = item_count(tab);
-    const float row_h = tab == kInputTab ? 8.5f : (n >= 8 ? 15.0f : 17.0f);
-    const float y0 = tab_y + tab_h + (tab == kInputTab ? 5.0f : (n >= 8 ? 10.0f : 12.0f));
-    const float hl_y = tab == kInputTab ? 1.0f : 3.0f;
+    const float row_h = tab == kInputTab ? 8.5f : (n >= 10 ? 11.2f : (n >= 8 ? 15.0f : 17.0f));
+    const float y0 = tab_y + tab_h + (tab == kInputTab ? 5.0f : (n >= 10 ? 6.0f : (n >= 8 ? 10.0f : 12.0f)));
+    const float hl_y = tab == kInputTab ? 1.0f : (n >= 10 ? 1.5f : 3.0f);
     if (ly >= y0 - hl_y && ly <= y0 - hl_y + (float)n * row_h) {
         const int idx = SDL_clamp((int)((ly - (y0 - hl_y)) / row_h), 0, n - 1);
         sel = idx;
         capture = -1;
         // Left third decreases/steps back; right two-thirds toggles/increases/activates
         const bool left_side = (lx < px + pw * 0.38f);
+        if (tab == 0 && (sel == 0 || sel == 1 || sel == 3 || sel == 4 || sel == 6))
+            return handle_key(left_side ? SDLK_LEFT : SDLK_RIGHT, st);
         if (tab == 1 && (sel == 1 || sel == 2)) return handle_key(left_side ? SDLK_LEFT : SDLK_RIGHT, st);
         if (tab == kInputTab && sel == 1) return handle_key(left_side ? SDLK_LEFT : SDLK_RIGHT, st);
         return handle_key(SDLK_RETURN, st);
@@ -170,6 +177,8 @@ void MenuUI::render(SDL_Renderer* ren, int ow, int oh, const Settings& st, const
 
     static const char* const kAspects[] = {"4:3 Original", "Integer", "Full Screen", "16:9 Widescreen"};
     static const char* const kScan[] = {"Off", "Subtle", "Strong"};
+    static const char* const kRenderModes[] = {"Original", "HD PBR", "Ray Tracing", "Path Tracing"};
+    static const char* const kQual[] = {"Low", "Medium", "High"};
     char lines[SB_COUNT + 3][72];
     const char* help = "";
     const char* const kTabHelp = "Left/Right or Q/E (L1/R1) to switch tabs";
@@ -177,18 +186,25 @@ void MenuUI::render(SDL_Renderer* ren, int ow, int oh, const Settings& st, const
 
     if (tab == 0) {
         const int sc = st.render_scale;
-        std::snprintf(lines[0], 72, "HD Textures       < %s >", st.hd_textures ? "ON (xBR/Pack)" : "Off (Original)");
-        std::snprintf(lines[1], 72, "Internal Res      < %dx (%dx%d) >", sc, SAT_WIDTH * sc, SAT_HEIGHT * sc);
-        std::snprintf(lines[2], 72, "FMV Upscale       < %s >", st.fmv_upscale ? "On" : "Off");
-        std::snprintf(lines[3], 72, "Aspect Ratio      < %s >", kAspects[st.aspect]);
-        std::snprintf(lines[4], 72, "Texture Filter    < %s >", st.linear ? "Bilinear" : "Nearest");
-        std::snprintf(lines[5], 72, "Fullscreen        < %s >", st.fullscreen ? "On" : "Off");
-        std::snprintf(lines[6], 72, "FPS Overlay       < %s >", st.show_fps ? "On" : "Off");
-        static const char* const kHelp[7] = {
-            "xBR & textures/ PNG replacement packs", "VDP1/VDP2 redrawn at 1x-8x (GPU video)",
-            "Smooth the movies at 2x and above", "Full Screen fills display (bezel off)",
-            "Output texture sampling", "Toggle fullscreen (F11)",
-            "Show fps and the GPU backend"};
+        std::snprintf(lines[0],  72, "Render Mode       < %s >", kRenderModes[st.render_mode]);
+        std::snprintf(lines[1],  72, "RT/PT Quality     < %s >", kQual[st.rt_quality]);
+        std::snprintf(lines[2],  72, "PBR Auto-Mat      < %s >", st.pbr_auto_materials ? "On" : "Off");
+        std::snprintf(lines[3],  72, "Bloom / Glow      < %d%% >", st.bloom);
+        std::snprintf(lines[4],  72, "Exposure          < %.1fx >", (float)st.exposure / 100.0f);
+        std::snprintf(lines[5],  72, "HD Textures       < %s >", st.hd_textures ? "ON (PBR/xBR)" : "Off (Original)");
+        std::snprintf(lines[6],  72, "Internal Res      < %dx (%dx%d) >", sc, SAT_WIDTH * sc, SAT_HEIGHT * sc);
+        std::snprintf(lines[7],  72, "FMV Upscale       < %s >", st.fmv_upscale ? "On" : "Off");
+        std::snprintf(lines[8],  72, "Aspect Ratio      < %s >", kAspects[st.aspect]);
+        std::snprintf(lines[9],  72, "Texture Filter    < %s >", st.linear ? "Bilinear" : "Nearest");
+        std::snprintf(lines[10], 72, "Fullscreen        < %s >", st.fullscreen ? "On" : "Off");
+        std::snprintf(lines[11], 72, "FPS Overlay       < %s >", st.show_fps ? "On" : "Off");
+        static const char* const kHelp[12] = {
+            "Re:Frame GPU pipeline (F8 toggle, F9 cycle)", "Shadow/reflection/GI ray budget",
+            "Heuristic metallic/emissive & procedural normals", "Emissive laser/explosion & highlight bloom",
+            "ACES filmic tonemap exposure", "Per-sprite textures/ PBR packs & xBR",
+            "VDP1/VDP2 redrawn at 1x-8x (GPU video)", "Smooth the movies at 2x and above",
+            "Full Screen fills display (bezel off)", "Output texture sampling",
+            "Toggle fullscreen (F11)", "Show fps and the GPU backend"};
         help = sel >= 0 ? kHelp[sel] : kTabHelp;
     } else if (tab == 1) {
         std::snprintf(lines[0], 72, "Audio Engine      < %s >", st.audio_remaster ? "REMASTER (DSP)" : "Original (SCSP)");
@@ -233,10 +249,10 @@ void MenuUI::render(SDL_Renderer* ren, int ow, int oh, const Settings& st, const
         help = sel >= 0 ? kHelp[sel] : kTabHelp;
     }
 
-    const float row_h = tab == kInputTab ? 8.5f : (n >= 8 ? 15.0f : 17.0f);
-    const float y0 = tab_y + tab_h + (tab == kInputTab ? 5.0f : (n >= 8 ? 10.0f : 12.0f));
-    const float hl_h = tab == kInputTab ? 8.5f : (n >= 8 ? 14.0f : 15.0f);
-    const float hl_y = tab == kInputTab ? 1.0f : 3.0f;
+    const float row_h = tab == kInputTab ? 8.5f : (n >= 10 ? 11.2f : (n >= 8 ? 15.0f : 17.0f));
+    const float y0 = tab_y + tab_h + (tab == kInputTab ? 5.0f : (n >= 10 ? 6.0f : (n >= 8 ? 10.0f : 12.0f)));
+    const float hl_h = tab == kInputTab ? 8.5f : (n >= 10 ? 10.5f : (n >= 8 ? 14.0f : 15.0f));
+    const float hl_y = tab == kInputTab ? 1.0f : (n >= 10 ? 1.5f : 3.0f);
     for (int i = 0; i < n; ++i) {
         const float y = y0 + (float)i * row_h;
         if (i == sel) {

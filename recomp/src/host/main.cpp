@@ -484,17 +484,29 @@ struct GpuHost {
     SDL_GPUTexture* wrapped = nullptr;
     int tw = 0, th = 0;
     bool on() const { return log != nullptr; }
-    int render_scale(const Settings& st) const { return st.hd_textures ? 1 : st.render_scale; }
-    int xbr_scale(const Settings& st) const { return st.hd_textures ? std::max(2, st.render_scale) : 0; }
-    bool start(saturn_t* sat, const Settings& st) {
+    int render_scale(const Settings& st) const { return (st.hd_textures && st.render_mode == 0) ? 1 : st.render_scale; }
+    int xbr_scale(const Settings& st) const { return (st.hd_textures && st.render_mode == 0) ? std::max(2, st.render_scale) : 0; }
+    static ReFrameConfig make_rf_cfg(const Settings& st) {
+        ReFrameConfig cfg;
+        cfg.render_mode = st.render_mode;
+        cfg.quality = st.rt_quality;
+        cfg.auto_pbr = st.pbr_auto_materials;
+        cfg.bloom = (float)st.bloom / 100.0f;
+        cfg.exposure = (float)st.exposure / 100.0f;
+        return cfg;
+    }
+    bool start(saturn_t* sat, const Settings& st, TexPack* tp) {
         if (!video.init(dev, render_scale(st))) return false;
         video.set_fmv_smooth(st.fmv_upscale);
+        video.set_tex_pack(tp);
+        video.set_reframe(make_rf_cfg(st));
         log = vlog_create();
         vlog_attach(sat, log);
         return true;
     }
     void apply(saturn_t* sat, const Settings& st) {
         video.set_fmv_smooth(st.fmv_upscale);
+        video.set_reframe(make_rf_cfg(st));
         if (video.scale() != render_scale(st)) {
             video.set_scale(render_scale(st));
             vlog_attach(sat, log);                // the new framebuffers start from the machine's
@@ -596,6 +608,12 @@ static int bezel_preview(int argc, char** argv, const char* out_bmp) {
         else if (!std::strcmp(argv[j], "--score") && j + 1 < argc) { tel.valid = true; tel.score = (uint32_t)std::strtoul(argv[++j], nullptr, 10); }
         else if (!std::strcmp(argv[j], "--stage") && j + 1 < argc) { tel.valid = true; tel.stage = (uint32_t)std::atoi(argv[++j]); }
         else if (!std::strcmp(argv[j], "--pad") && j + 1 < argc) { tel.pad_bits = (uint16_t)std::strtoul(argv[++j], nullptr, 16); }
+        else if (!std::strcmp(argv[j], "--render-mode") && j + 1 < argc) { st.render_mode = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--rt-quality") && j + 1 < argc) { st.rt_quality = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--bloom") && j + 1 < argc) { st.bloom = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--exposure") && j + 1 < argc) { st.exposure = std::atoi(argv[++j]); }
+        else if (!std::strcmp(argv[j], "--hd-textures")) { st.hd_textures = true; }
+        else if (!std::strcmp(argv[j], "--scale") && j + 1 < argc) { st.render_scale = std::atoi(argv[++j]); }
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
     SDL_Window* w = SDL_CreateWindow("ProjectGauntlet preview", ow, oh, SDL_WINDOW_HIDDEN);
@@ -665,7 +683,8 @@ int main(int argc, char** argv) {
     const char* pad_log_path = nullptr;        // --pad-log F: the pad word of every machine frame
     const char* shot = nullptr;                // --screenshot F: save the last picture as BMP
     const char* rec_dir = nullptr;             // --record DIR: every shown picture (menu included) as DIR/NNNNNN.bmp
-    const char* dump_tex_dir = nullptr;        // --dump-textures DIR: dump unique frames/sprites as BMP for HD packs
+    const char* dump_tex_dir = nullptr;        // --dump-textures DIR: dump unique VDP1 sprites as RGBA PNG + manifest.csv
+    const char* tex_pack_dir = nullptr;        // --textures DIR: override HD PBR texture pack directory
     int rec_w = 960, rec_h = 540, rec_every = 1;  // --record-size WxH, --record-every N (shown pictures)
     double rec_fps = 0, events_hz = 0;            // --record-fps N, --events-hz N: wall-clock timing
     for (int i = 1; i < argc; i++) {
@@ -677,6 +696,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) shot = argv[++i];
         else if (!std::strcmp(argv[i], "--record") && i + 1 < argc) rec_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--dump-textures") && i + 1 < argc) dump_tex_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--textures") && i + 1 < argc) tex_pack_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--record-size") && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &rec_w, &rec_h);
         else if (!std::strcmp(argv[i], "--record-every") && i + 1 < argc) rec_every = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--record-fps") && i + 1 < argc) rec_fps = std::atof(argv[++i]);
@@ -689,6 +709,18 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) st.render_scale = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (!std::strcmp(argv[i], "--benchmark")) benchmark = true;   // no vsync, no pacing; report frame times
         else if (!std::strcmp(argv[i], "--av-stats")) av_stats = true;     // report pacing and audio queue at exit
+        else if (!std::strcmp(argv[i], "--render-mode") && i + 1 < argc) {
+            const char* m = argv[++i];
+            if (!std::strcmp(m, "original") || !std::strcmp(m, "0")) st.render_mode = 0;
+            else if (!std::strcmp(m, "pbr") || !std::strcmp(m, "1")) st.render_mode = 1;
+            else if (!std::strcmp(m, "rt") || !std::strcmp(m, "2")) st.render_mode = 2;
+            else if (!std::strcmp(m, "pt") || !std::strcmp(m, "3")) st.render_mode = 3;
+        } else if (!std::strcmp(argv[i], "--rt-quality") && i + 1 < argc) {
+            const char* q = argv[++i];
+            if (!std::strcmp(q, "low") || !std::strcmp(q, "0")) st.rt_quality = 0;
+            else if (!std::strcmp(q, "med") || !std::strcmp(q, "medium") || !std::strcmp(q, "1")) st.rt_quality = 1;
+            else if (!std::strcmp(q, "high") || !std::strcmp(q, "2")) st.rt_quality = 2;
+        }
     }
     long frame_no = 0;
     double bench_ms = 0;
@@ -746,6 +778,7 @@ int main(int argc, char** argv) {
     }
     TexPack tex_pack;
     if (dump_tex_dir) tex_pack.dump_dir = dump_tex_dir;
+    if (tex_pack_dir) tex_pack.pack_dir = tex_pack_dir;
     auto sync_machine_settings = [&]() {
         sat->cdb.fast = st.fast_cd ? 1 : 0;
         cdda_player.enabled = st.cdda_replace;
@@ -807,7 +840,7 @@ int main(int argc, char** argv) {
 #ifdef FH_HAVE_GPU
     GpuHost gh;
     gh.dev = (SDL_GPUDevice*)gpu_dev;
-    if (gh.dev && !gh.start(sat, st)) {
+    if (gh.dev && !gh.start(sat, st, &tex_pack)) {
         std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
         gh.release();
     }
@@ -1223,6 +1256,24 @@ int main(int argc, char** argv) {
                     load_state();
                 }
                 else if (k == SDLK_F6 || k == SDLK_F7) { slot = (slot + (k == SDLK_F7 ? 1 : 9)) % 10; notify("Slot " + std::to_string(slot)); }
+                else if (k == SDLK_F8 && !menu) {
+                    static int last_nextgen = 3; // default to Path Tracing
+                    if (st.render_mode == 0) st.render_mode = last_nextgen;
+                    else { last_nextgen = st.render_mode; st.render_mode = 0; }
+                    static const char* const kModeNames[] = {"ORIGINAL", "HD PBR", "RAY TRACING", "PATH TRACING"};
+#ifdef FH_HAVE_GPU
+                    if (gh.on()) gh.apply(sat, st);
+#endif
+                    notify(std::string("Render: ") + kModeNames[st.render_mode]);
+                }
+                else if (k == SDLK_F9 && !menu) {
+                    st.render_mode = (st.render_mode + 1) % 4;
+                    static const char* const kModeNames[] = {"ORIGINAL", "HD PBR", "RAY TRACING", "PATH TRACING"};
+#ifdef FH_HAVE_GPU
+                    if (gh.on()) gh.apply(sat, st);
+#endif
+                    notify(std::string("Render: ") + kModeNames[st.render_mode]);
+                }
                 else if (k == SDLK_F11) { st.fullscreen = !st.fullscreen; SDL_SetWindowFullscreen(win, st.fullscreen); }
                 else if (menu) apply(menu_ui.handle_key(k, st));
             }
@@ -1378,6 +1429,15 @@ int main(int argc, char** argv) {
             t_aud_ns += SDL_GetTicksNS() - ta0;
 #ifdef FH_HAVE_GPU
             if (gcb) {
+                RfTelemetryHints rf_hints;
+                rf_hints.valid = tel.valid;
+                rf_hints.stage = tel.stage;
+                rf_hints.boss_phase = tel.boss_phase;
+                rf_hints.overweapon_active = tel.overweapon_active;
+                rf_hints.overweapon_energy = tel.overweapon_energy;
+                rf_hints.weapon_flare = tel.weapon_flare;
+                rf_hints.hit_flare = tel.hit_flare;
+                gh.video.set_telemetry(rf_hints);
                 vlog_sync(sat);
                 gh.video.render(gcb, gh.log);
                 vlog_clear(gh.log);

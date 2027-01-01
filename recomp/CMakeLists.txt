@@ -158,18 +158,20 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT ANDROID)
   target_link_libraries(fhrun PRIVATE fhnative)
 endif()
 
-# GPU renderer (phase 6): VDP1 and VDP2 at N x on SDL_GPU compute shaders. The shaders are
-# GLSL compiled to SPIR-V with glslc at build time and embedded in the executable.
+# GPU renderer (phase 6 + Re:Frame PBR/RT/PT): VDP1 and VDP2 at N x on SDL_GPU compute shaders.
+# The shaders are GLSL compiled to SPIR-V at build time and embedded in the executable.
 set(FH_GPU OFF)
 if(NOT FH_SDL2 AND NOT ANDROID)
   find_program(GLSLC glslc)
   find_program(GLSLANG glslangValidator)
   find_program(SPIRV_CROSS spirv-cross)
+  find_package(Python3 COMPONENTS Interpreter)
   if(GLSLC OR GLSLANG)
     set(FH_GPU ON)
     set(FH_SPV_DIR ${CMAKE_BINARY_DIR}/spv)
     set(FH_SPV_HEADERS)
-    foreach(sh vdp1_prep vdp1_raster vdp1_erase vdp1_cpufb vdp2_compose xbr crt)
+    foreach(sh vdp1_prep vdp1_raster vdp1_erase vdp1_cpufb vdp2_compose xbr crt
+               reframe_gbuffer reframe_trace reframe_denoise reframe_tonemap)
       set(src ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/${sh}.comp)
       if(GLSLC)
         set(FH_SPV_CMD ${GLSLC} -fshader-stage=compute -O -I ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders ${src} -o ${FH_SPV_DIR}/${sh}.spv)
@@ -181,25 +183,33 @@ if(NOT FH_SDL2 AND NOT ANDROID)
         COMMAND ${CMAKE_COMMAND} -E make_directory ${FH_SPV_DIR}
         COMMAND ${FH_SPV_CMD}
         COMMAND ${CMAKE_COMMAND} -DIN=${FH_SPV_DIR}/${sh}.spv -DOUT=${FH_SPV_DIR}/${sh}_spv.h -DNAME=${sh}_spv -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake
-        DEPENDS ${src} ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/vdp1_common.glsl ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake
+        DEPENDS ${src} ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/vdp1_common.glsl
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/reframe_common.glsl
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake
         COMMENT "Compiling shader ${sh}")
       list(APPEND FH_SPV_HEADERS ${FH_SPV_DIR}/${sh}_spv.h)
       if(SPIRV_CROSS)
+        set(FH_MSL_FIX_CMD ${CMAKE_COMMAND} -E true)
+        if(Python3_FOUND)
+          set(FH_MSL_FIX_CMD ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_msl_bindings.py ${src} ${FH_SPV_DIR}/${sh}.metal)
+        endif()
         add_custom_command(
           OUTPUT ${FH_SPV_DIR}/${sh}_msl.h
           COMMAND ${SPIRV_CROSS} --msl --msl-version 20100 ${FH_SPV_DIR}/${sh}.spv --output ${FH_SPV_DIR}/${sh}.metal
+          COMMAND ${FH_MSL_FIX_CMD}
           COMMAND ${CMAKE_COMMAND} -DIN=${FH_SPV_DIR}/${sh}.metal -DOUT=${FH_SPV_DIR}/${sh}_msl.h -DNAME=${sh}_msl -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake
           DEPENDS ${FH_SPV_DIR}/${sh}_spv.h ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake
+                  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_msl_bindings.py
           COMMENT "Translating shader ${sh} to MSL (Metal)")
         list(APPEND FH_SPV_HEADERS ${FH_SPV_DIR}/${sh}_msl.h)
       endif()
     endforeach()
-    add_library(fhgpu STATIC src/gpu/gpu_video.cpp ${FH_SPV_HEADERS})
+    add_library(fhgpu STATIC src/gpu/gpu_video.cpp src/gpu/reframe_scene.cpp ${FH_SPV_HEADERS})
     if(SPIRV_CROSS)
       target_compile_definitions(fhgpu PUBLIC FH_HAVE_MSL=1)
     endif()
-    target_include_directories(fhgpu PUBLIC src/gpu PRIVATE ${FH_SPV_DIR})
-    target_link_libraries(fhgpu PUBLIC ${FH_SDL_TARGET} fhmachine)
+    target_include_directories(fhgpu PUBLIC src/gpu src/host PRIVATE ${FH_SPV_DIR})
+    target_link_libraries(fhgpu PUBLIC ${FH_SDL_TARGET} fhmachine fhtexpack)
     target_compile_options(fhgpu PRIVATE -Wall -Wextra)
     add_executable(fhgpu_check tools/fhgpu.cpp)
     target_link_libraries(fhgpu_check PRIVATE fhgpu fhnative)
@@ -217,6 +227,11 @@ add_library(fhimage STATIC src/host/image.c)
 target_include_directories(fhimage PUBLIC src/host third_party/stb)
 target_compile_options(fhimage PRIVATE -w)
 
+add_library(fhtexpack STATIC src/host/tex_pack.cpp)
+target_include_directories(fhtexpack PUBLIC src/host src/machine)
+target_link_libraries(fhtexpack PUBLIC fhimage)
+target_compile_options(fhtexpack PRIVATE -Wall -Wextra)
+
 set(PROJECTGAUNTLET_HOST_SOURCES
   src/host/main.cpp
   src/host/bezel.cpp
@@ -224,7 +239,6 @@ set(PROJECTGAUNTLET_HOST_SOURCES
   src/host/audio_remaster.cpp
   src/host/cdda_player.cpp
   src/host/subtitles.cpp
-  src/host/tex_pack.cpp
   src/host/touch_pad.cpp)
 if(ANDROID)
   add_library(projectgauntlet SHARED ${PROJECTGAUNTLET_HOST_SOURCES})
@@ -254,7 +268,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND FH_SWITCH_VULKAN)
     expat zstd z nx stdc++ m
     -Wl,--end-group)
 endif()
-target_link_libraries(projectgauntlet PRIVATE ${FH_SDL_TARGET} fhnative fhdisc fhvideo fhimage)
+target_link_libraries(projectgauntlet PRIVATE ${FH_SDL_TARGET} fhnative fhdisc fhvideo fhimage fhtexpack)
 target_compile_options(projectgauntlet PRIVATE -Wall -Wextra)
 target_compile_definitions(projectgauntlet PRIVATE FH_VERSION="${PROJECT_VERSION}"
                                                    FH_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
@@ -317,6 +331,10 @@ add_test(NAME no_disc_message COMMAND projectgauntlet)
 set_tests_properties(no_disc_message PROPERTIES PASS_REGULAR_EXPRESSION "disc not found" WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME bezel_preview COMMAND projectgauntlet --bezel-preview ${CMAKE_BINARY_DIR}/bezel_preview.bmp)
 set_tests_properties(bezel_preview PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy")
+if(FH_GPU)
+  add_test(NAME reframe_gpu_demo COMMAND fhgpu --demo-scene --scale 2 --out ${CMAKE_BINARY_DIR}/reframe_demo)
+  set_tests_properties(reframe_gpu_demo PROPERTIES PASS_REGULAR_EXPRESSION "bit-exact check: 0 diffs" SKIP_RETURN_CODE 77)
+endif()
 # With FH_TEST_DISC=/path/to/disc.cue the real disc is checked too.
 if(DEFINED ENV{FH_TEST_DISC})
   add_test(NAME disc_check COMMAND projectgauntlet --check "$ENV{FH_TEST_DISC}")

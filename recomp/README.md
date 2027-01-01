@@ -25,10 +25,10 @@ built on the ProjectGauntlet decompilation in this repository.
 - **Native Recompiled Code**: `tools/sh2recomp.py` statically recompiles `0KERNEL.BIN` plus
   overlays (`TITLE.BIN`, `OPENING.BIN`, `GAME.BIN`, `RVR01.BIN`, `S00.BIN`, `S01.BIN`) to C at
   build time for both SH-2 CPUs.
-- **GPU Compute Video (SDL_GPU / Vulkan SPIR-V & optional Metal MSL)**: VDP1 and VDP2 redrawn at
-  **1×–8×** internal resolution on compute shaders, optional **xBR**, **HD texture packs**
-  (`textures/<hash>.png`, `--dump-textures DIR`), **CRT** shader, and **FMV smoothing**;
-  falls back automatically to software rendering (`--software-video`).
+- **GPU Compute Video & Re:Frame Next-Gen Pipeline (SDL_GPU / Vulkan SPIR-V & Metal MSL)**:
+  - **Original Mode (bit-exact)**: VDP1 and VDP2 redrawn at **1×–8×** internal resolution on compute shaders, optional **xBR**, **CRT** shader, and **FMV smoothing**; falls back automatically to software rendering (`--software-video`).
+  - **Per-Primitive HD PBR Texture Packs**: VDP1 sprites/polygons hashed individually (`textures/<hash>.png`, `_albedo.png`, `_normal.png`, `_roughness.png`, `_metallic.png`, `_emissive.png` + optional `textures/materials.ini`), automatic heuristic PBR material classifier + procedural Sobel normal synthesis, and per-sprite RGBA PNG dumper (`--dump-textures DIR` with `manifest.csv`).
+  - **Real-Time HD PBR, Ray Tracing & Path Tracing**: 2.5D/3D scene & dynamic emissive light extraction from VDP1/VDP2 + Work RAM telemetry, `32×24` spatial acceleration grid, Cook-Torrance GGX PBR, ray-traced soft shadows & glossy reflections, 1–2 bounce stochastic Path Traced Global Illumination, SVGF-lite temporal/spatial denoiser, emissive bloom, and ACES filmic tonemapping (`F8` toggles Original vs Next-Gen, `F9` cycles modes).
 - **Adaptive PI Audio & Remaster DSP**: smooth PI dynamic rate resampling + click-free underrun recovery ramps (`0` underruns), optional mastering chain on the SCSP mix (DC block, 3-band EQ, exciter,
   bass-safe stereo widening, light plate reverb, soft limiter) with 20 ms crossfade, plus
   `music/trackNN.flac|ogg|wav` CD-DA soundtrack replacement.
@@ -71,3 +71,4 @@ recomp/build/fhrun disc.cue --frames 2800 --verify
 | F11 | Fullscreen |
 | F2 / F4 | Save / Load state (current slot) |
 | F6 / F7 | Previous / Next state slot (0–9) |
+| F8 / F9 | Toggle Original vs Next-Gen / Cycle Render Mode (Original, HD PBR, RT, PT) |

@@ -1,0 +1,77 @@
+#version 450
+// ProjectGauntlet Re:Frame — Emissive Bloom, Exposure & ACES Filmic Tonemapping.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RAD_IN;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D GBUF_EMIS;
+layout(set = 0, binding = 2, rgba8)   uniform readonly image2D SRC_ORIG;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;
+
+layout(set = 1, binding = 0, rgba8)   uniform writeonly image2D FINAL_OUT;
+
+layout(std140, set = 2, binding = 0) uniform Params {
+    int width, height, compare_split, pad0;
+    float bloom_strength, exposure, pad1, pad2;
+};
+
+vec3 aces_tonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 sample_bloom_tap(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(width - 1, height - 1));
+    vec3 r = imageLoad(RAD_IN, c).rgb;
+    vec3 e = imageLoad(GBUF_EMIS, c).rgb;
+    vec3 bright = max(r - vec3(0.85), vec3(0.0)) + e * 0.85;
+    return bright;
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= width || pix.y >= height) return;
+
+    // Optional live split-screen comparison (left = Original, right = Next-Gen)
+    if (compare_split > 0 && pix.x < compare_split) {
+        vec4 orig = imageLoad(SRC_ORIG, pix);
+        if (abs(pix.x - compare_split) <= 1) orig = vec4(0.0, 0.96, 1.0, 1.0);
+        imageStore(FINAL_OUT, pix, orig);
+        return;
+    }
+
+    vec4 meta = imageLoad(GBUF_META, pix);
+    uint flags = uint(meta.z + 0.5);
+    if ((flags & 1u) != 0u) {
+        // Keep HUD / UI pixel-crisp from original image
+        imageStore(FINAL_OUT, pix, imageLoad(SRC_ORIG, pix));
+        return;
+    }
+
+    vec3 rad = imageLoad(RAD_IN, pix).rgb;
+
+    // Dual-ring Gaussian bloom for lasers, explosions, Over Weapon, and specular glints
+    vec3 bloom = vec3(0.0);
+    if (bloom_strength > 0.001) {
+        const ivec2 offs1[8] = ivec2[8](
+            ivec2( 2,  0), ivec2(-2,  0), ivec2( 0,  2), ivec2( 0, -2),
+            ivec2( 2,  2), ivec2(-2,  2), ivec2( 2, -2), ivec2(-2, -2)
+        );
+        const ivec2 offs2[8] = ivec2[8](
+            ivec2( 5,  0), ivec2(-5,  0), ivec2( 0,  5), ivec2( 0, -5),
+            ivec2( 4,  4), ivec2(-4,  4), ivec2( 4, -4), ivec2(-4, -4)
+        );
+        for (int i = 0; i < 8; i++) {
+            bloom += sample_bloom_tap(pix + offs1[i]) * 0.075;
+            bloom += sample_bloom_tap(pix + offs2[i]) * 0.045;
+        }
+        rad += bloom * bloom_strength;
+    }
+
+    vec3 mapped = aces_tonemap(rad * exposure);
+    vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
+    imageStore(FINAL_OUT, pix, vec4(srgb, 1.0));
+}
