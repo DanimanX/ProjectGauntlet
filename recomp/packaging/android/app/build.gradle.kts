@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
 }
 
-val fhVersionName = (project.findProperty("fhVersionName") as String?) ?: "0.0.10"
+val fhVersionName = (project.findProperty("fhVersionName") as String?) ?: "0.1.0"
 val fhVersionCode = ((project.findProperty("fhVersionCode") as String?) ?: "10").toInt()
 val fhSdl3Src = (project.findProperty("fhSdl3Src") as String?)
     ?: System.getenv("FH_SDL3_SRC")

@@ -3,6 +3,7 @@
 
   # ProjectGauntlet
 
+  [![Version](https://img.shields.io/badge/Release-v0.1.0-00B4D8?style=flat-square)](https://github.com/DanimanX/ProjectGauntlet/releases/tag/v0.1.0)
   [![Platform](https://img.shields.io/badge/Platform-Sega%20Saturn%20(SH--2)-1E40AF?style=flat-square)](#)
   [![Game](https://img.shields.io/badge/Game-Thunder%20Force%20V-0369A1?style=flat-square)](#)
   [![Language](https://img.shields.io/badge/Language-C%20%2F%20C%2B%2B%20%2F%20SH--2%20ASM-B91C1C?style=flat-square)](#)
@@ -18,15 +19,15 @@
 ---
 
 <div align="center">
-  <img src="assets/recomp_demo.gif" alt="ProjectGauntlet recomp: Stage 1 Deep Purple boss battle with the live M2 ShotTriggers-style functional gadget bezel" width="720" />
+  <img src="assets/recomp_demo.gif" alt="ProjectGauntlet recomp v0.1.0: Stage 1 No Blue live 4K PBR + Path Tracing gameplay with the M2 ShotTriggers-style functional gadget bezel" width="720" />
 
-  <sub>The native recomp (<a href="recomp/"><code>recomp/</code></a>) running Stage 1 ("No Blue" — Deep Purple boss) in real time with the <strong>M2 ShotTriggers-style 16:9 functional gadget bezel</strong>: Mission/Stage, 5-Weapon Armament cards, Thrust LEDs, 3 CRAW pods, RVR-01 Ship Stock, 9-digit Score + Sparkline, Over Weapon reactor, Boss Alert hazard banner, and live 8-way Arcade Stick + Saturn 6-button Input Monitor react every frame to Saturn Work RAM and controller input.</sub>
+  <sub>The native recomp (<a href="recomp/"><code>recomp/</code></a>) v0.1.0 running Stage 1 ("No Blue") live with the <strong>Re:Frame 4K PBR + Path Tracing GPU pipeline (60+ FPS)</strong> inside the <strong>M2 ShotTriggers-style 16:9 functional gadget bezel</strong>: Mission/Stage, 5-Weapon Armament cards, Thrust LEDs, 3 CRAW pods, RVR-01 Ship Stock, 9-digit Score + Sparkline, Over Weapon reactor, Boss Alert hazard banner, and live 8-way Arcade Stick + Saturn 6-button Input Monitor react every frame to Saturn Work RAM and controller input.</sub>
 
   <br/><br/>
 
-  <img src="assets/recomp_menu.gif" alt="ProjectGauntlet in-app configuration menu" width="540" />
+  <img src="assets/recomp_menu.gif" alt="ProjectGauntlet v0.1.0 in-app VIDEO configuration menu" width="540" />
 
-  <sub>In-app configuration menu (VIDEO, AUDIO, BEZEL, INPUT, SYSTEM) over live Stage 1 boss combat.</sub>
+  <sub>In-app configuration menu (VIDEO, AUDIO, BEZEL, INPUT, SYSTEM) in <code>v0.1.0</code> cycling live Re:Frame controls: Render Mode, Output Resolution (1080p / 2K / 4K), and PBR Texture Tier.</sub>
 </div>
 
 ---

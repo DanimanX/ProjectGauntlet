@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
-        run: brew install ninja
+        run: brew install ninja glslang spirv-cross
       - name: App
         run: recomp/packaging/macos/make_app.sh dist
       - name: Smoke test
@@ -139,5 +139,5 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
-              --notes "Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), Nintendo Switch (.nro with Turbo Switch Vulkan / Mesa 26.2.3 NVK), and Android (arm64-v8a APK with toggleable Sega Saturn touch controls and native disc folder importer), with low-latency frame pacing, adaptive audio resampling, SH-2/SCU DSP/SCSP optimizations, functional 16:9 RVR-01 Gauntlet cockpit bezel, GPU compute video (1x-8x, xBR, CRT), Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included. See README.txt in each package."
+              --notes "ProjectGauntlet ${GITHUB_REF_NAME} — Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), Nintendo Switch (.nro with Turbo Switch Vulkan), and Android (arm64-v8a APK). New in v0.1.0: Re:Frame Next-Gen GPU Pipeline (Vulkan SPIR-V & Apple Metal MSL) with 1080p/2K/4K HD PBR Texture Packs, per-primitive VDP1 texture hashing & PNG dumper, real-time Ray Tracing (soft shadows + glossy ocean/hull reflections), 1-2 bounce Path Tracing (GI + SVGF-lite denoiser) running at 60+ FPS across 1080p/2K/4K, live F8/F9 toggles, plus M2 ShotTriggers 16:9 gadget bezel, Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included."
           fi
