@@ -867,7 +867,7 @@ bool GpuVideo::render_reframe_image(SDL_GPUCommandBuffer* cb, const uint8_t* rgb
             if (cnt == 0) continue;
             const float fx0 = (float)gx / (float)GW, fy0 = (float)gy / (float)GH;
             const float fx1 = (float)(gx + 1) / (float)GW, fy1 = (float)(gy + 1) / (float)GH;
-            const bool is_hud = (gy <= 1);
+            const bool is_hud = (gy <= 2) || (gx <= 7 && gy <= 6);
             const bool is_hot = !is_hud && (hot_cnt > cnt / 5) && (max_lum > 0.80f);
 
             // Keep sky & ocean 100% seamless (no boxy grid quads); only emit UI strip & dynamic emissive light sources

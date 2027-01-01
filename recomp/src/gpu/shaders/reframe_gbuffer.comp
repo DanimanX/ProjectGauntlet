@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// ProjectGauntlet Re:Frame — G-Buffer & Per-Primitive HD PBR Texture Replacement pass.
+// ProjectGauntlet Re:Frame — Next-Gen G-Buffer, Edge-Preserving HD Surface Reconstruction,
+// Procedural PBR Micro-Detail (Brushed Metal + Ocean Waves) & Per-Primitive HD PBR Atlas.
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, rgba8) uniform readonly image2D SRC_IMG;
@@ -37,9 +38,51 @@ layout(std140, set = 2, binding = 0) uniform Params {
     OUTV = mix(mix(_c00, _c10, _f.x), mix(_c01, _c11, _f.x), _f.y); \
 }
 
-float tap_luma(ivec2 p) {
-    ivec2 c = clamp(p, ivec2(0), ivec2(width - 1, height - 1));
-    return rf_luma(imageLoad(SRC_IMG, c).rgb);
+vec3 tap_rgb(ivec2 p) {
+    return imageLoad(SRC_IMG, clamp(p, ivec2(0), ivec2(width - 1, height - 1))).rgb;
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Multi-octave procedural PBR wave normal for VDP2 ocean/water planes
+vec3 ocean_wave_normal(vec2 uv, float phase) {
+    // Perspective-foreshortened UV on water plane
+    float depth_t = max(uv.y - 0.46, 0.02);
+    vec2 wp = vec2(uv.x * 28.0 / (depth_t + 0.25), 14.0 / (depth_t + 0.08));
+    wp.x += phase * 0.45;
+    float eps = 0.08;
+    float h0 = vnoise(wp) * 0.55 + vnoise(wp * 2.3 + vec2(phase * 0.7, 1.4)) * 0.30 + vnoise(wp * 5.2) * 0.15;
+    float hx = vnoise(wp + vec2(eps, 0.0)) * 0.55 + vnoise(wp * 2.3 + vec2(phase * 0.7 + eps * 2.3, 1.4)) * 0.30 + vnoise(wp * 5.2 + vec2(eps * 5.2, 0.0)) * 0.15;
+    float hy = vnoise(wp + vec2(0.0, eps)) * 0.55 + vnoise(wp * 2.3 + vec2(phase * 0.7, 1.4 + eps * 2.3)) * 0.30 + vnoise(wp * 5.2 + vec2(0.0, eps * 5.2)) * 0.15;
+    return normalize(vec3((h0 - hx) * 2.2, (h0 - hy) * 2.8, 1.0));
+}
+
+// Procedural aerospace brushed-metal panel micro-normal for metallic hulls
+vec3 metal_panel_normal(vec2 uv) {
+    vec2 gp = uv * vec2(18.0, 12.0);
+    vec2 f = fract(gp);
+    float seam_x = smoothstep(0.0, 0.04, f.x) * smoothstep(0.0, 0.04, 1.0 - f.x);
+    float seam_y = smoothstep(0.0, 0.04, f.y) * smoothstep(0.0, 0.04, 1.0 - f.y);
+    float bevel_x = (f.x < 0.05 ? -0.35 : (f.x > 0.95 ? 0.35 : 0.0));
+    float bevel_y = (f.y < 0.05 ? -0.35 : (f.y > 0.95 ? 0.35 : 0.0));
+    float brush = (vnoise(vec2(uv.x * 220.0, uv.y * 26.0)) - 0.5) * 0.18;
+    float s = seam_x * seam_y;
+    return normalize(vec3(bevel_x + brush, bevel_y + brush * 0.5, 0.85 + 0.15 * s));
 }
 
 void main() {
@@ -47,33 +90,101 @@ void main() {
     if (pix.x >= width || pix.y >= height) return;
 
     vec2 uv_scr = (vec2(pix) + 0.5) / vec2(float(width), float(height));
-    vec3 orig_srgb = imageLoad(SRC_IMG, pix).rgb;
-    vec3 albedo = srgb_to_lin(orig_srgb);
+    vec3 orig_srgb = tap_rgb(pix);
 
-    // Procedural Sobel micro-normal from upscaled Saturn frame luminance
-    float tl = tap_luma(pix + ivec2(-1, -1));
-    float t  = tap_luma(pix + ivec2( 0, -1));
-    float tr = tap_luma(pix + ivec2( 1, -1));
-    float l  = tap_luma(pix + ivec2(-1,  0));
-    float r  = tap_luma(pix + ivec2( 1,  0));
-    float bl = tap_luma(pix + ivec2(-1,  1));
-    float b  = tap_luma(pix + ivec2( 0,  1));
-    float br = tap_luma(pix + ivec2( 1,  1));
+    // Edge-preserving bilateral HD filter to eliminate 1997 15-bit dithering & pixel staircases
+    // while keeping silhouette edges razor-sharp!
+    vec3 smooth_srgb = orig_srgb;
+    float wsum = 1.0;
+    float c_lum = rf_luma(orig_srgb);
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            vec3 q = tap_rgb(pix + ivec2(dx, dy));
+            vec3 diff = q - orig_srgb;
+            float d2 = dot(diff, diff);
+            float w = exp(-d2 * 38.0) * exp(-float(dx * dx + dy * dy) * 0.22);
+            smooth_srgb += q * w;
+            wsum += w;
+        }
+    }
+    smooth_srgb /= wsum;
+
+    // Sobel micro-normal on smoothed HD luminance (clean 3D bevels, no pixel noise!)
+    float tl = rf_luma(tap_rgb(pix + ivec2(-2, -2)));
+    float t  = rf_luma(tap_rgb(pix + ivec2( 0, -2)));
+    float tr = rf_luma(tap_rgb(pix + ivec2( 2, -2)));
+    float l  = rf_luma(tap_rgb(pix + ivec2(-2,  0)));
+    float r  = rf_luma(tap_rgb(pix + ivec2( 2,  0)));
+    float bl = rf_luma(tap_rgb(pix + ivec2(-2,  2)));
+    float b  = rf_luma(tap_rgb(pix + ivec2( 0,  2)));
+    float br = rf_luma(tap_rgb(pix + ivec2( 2,  2)));
     float sdx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
     float sdy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
     float avg_nb = (tl + t + tr + l + r + bl + b + br) * 0.125;
-    float c_lum = rf_luma(orig_srgb);
-    float ao = clamp(0.86 + (c_lum - avg_nb) * 0.55, 0.50, 1.0);
+    float ao = clamp(0.84 + (c_lum - avg_nb) * 0.65, 0.40, 1.0);
 
-    // Default VDP2 background plane reconstruction (ocean/city/sky depth gradient)
+    vec3 albedo = srgb_to_lin(smooth_srgb);
+    float s_lum = rf_luma(smooth_srgb);
+    float mx_c = max(smooth_srgb.r, max(smooth_srgb.g, smooth_srgb.b));
+    float mn_c = min(smooth_srgb.r, min(smooth_srgb.g, smooth_srgb.b));
+    float sat = mx_c > 1e-4 ? (mx_c - mn_c) / mx_c : 0.0;
+
+    // Classify scene regions automatically for dramatic Re:Frame remake materials:
+    // - Metallic purple/violet/silver boss & ship hulls (anodized aerospace metal)
+    // - Deep ocean water below horizon (animated wave normals + glossy mirror reflections)
+    // - Blazing white/cyan/orange plasma beams, wake, and explosions (HDR emissive!)
+    bool is_purple_hull = (smooth_srgb.r > 0.22 && smooth_srgb.b > 0.26 && smooth_srgb.g < smooth_srgb.r * 0.85 && s_lum > 0.14);
+    bool is_water_plane = (uv_scr.y > 0.50 && !is_purple_hull && smooth_srgb.b >= smooth_srgb.r * 0.95 && s_lum < 0.58);
+    bool is_energy_hot  = (s_lum > 0.72) || (smooth_srgb.b > 0.65 && smooth_srgb.g > 0.62 && s_lum > 0.52) ||
+                          (smooth_srgb.r > 0.78 && smooth_srgb.g > 0.42 && smooth_srgb.b < 0.35);
+
     float z_depth = mix(0.96, 0.76, uv_scr.y);
-    vec3 N = normalize(vec3(-sdx * 0.85, -sdy * 0.85, 1.0));
-    float roughness = mix(0.62, 0.24, smoothstep(0.45, 0.92, uv_scr.y)); // reflective lower water/city plane
-    float metallic = mix(0.08, 0.32, smoothstep(0.55, 0.95, uv_scr.y));
+    vec3 N = normalize(vec3(-sdx * 1.35, -sdy * 1.35, 1.0));
+    float roughness = 0.58;
+    float metallic = 0.12;
     float emis_strength = 0.0;
     vec3 emis_rgb = vec3(0.0);
     uint flags = 0u;
     int hit_prim = -1;
+
+    if (auto_pbr != 0) {
+        if (is_purple_hull) {
+            // Anodized titanium Deep Purple boss armor with beveled panel lines!
+            vec3 mp = metal_panel_normal(uv_scr);
+            N = normalize(vec3(-sdx * 2.2, -sdy * 2.2, 1.0) + vec3(mp.xy * 0.55, 0.0));
+            metallic = 0.86;
+            roughness = clamp(0.18 + (0.5 - s_lum) * 0.14, 0.10, 0.34);
+            // Deepen anodized saturation slightly for rich metallic sheen
+            albedo = mix(albedo, pow(albedo, vec3(0.92)) * vec3(1.12, 0.95, 1.18), 0.35);
+            z_depth = 0.36;
+            flags |= RF_FLAG_QUAD_3D;
+        } else if (is_water_plane) {
+            // Glossy animated ocean surface (catches planar + RT reflections of boss & lasers!)
+            vec3 wn = ocean_wave_normal(uv_scr, float(stage) * 0.35);
+            N = normalize(mix(wn, vec3(-sdx * 0.6, -sdy * 0.6, 1.0), 0.25));
+            metallic = 0.42;
+            roughness = 0.12;
+            albedo *= vec3(0.72, 0.84, 1.05); // rich deep oceanic blue
+            z_depth = mix(0.88, 0.68, (uv_scr.y - 0.50) * 2.0);
+            flags |= RF_FLAG_FLAT_POLY; // tag water plane for mirror reflection in trace shader
+        } else if (is_energy_hot) {
+            // Blazing plasma wake, Over Weapon, explosions & thrusters
+            metallic = 0.05;
+            roughness = 0.14;
+            float hot = smoothstep(0.55, 0.96, s_lum);
+            emis_strength = 1.6 + 3.2 * hot;
+            vec3 tint = (smooth_srgb.b > smooth_srgb.r) ? vec3(0.45, 0.95, 1.35) : vec3(1.25, 0.85, 0.55);
+            emis_rgb = albedo * tint * emis_strength;
+            z_depth = 0.28;
+            flags |= RF_FLAG_EMISSIVE;
+        } else {
+            // Stormy atmospheric sky clouds
+            N = normalize(vec3(-sdx * 0.5, -sdy * 0.5, 1.0));
+            roughness = 0.82;
+            metallic = 0.02;
+        }
+    }
 
     // Check hardware VDP1 framebuffer occupancy so transparent sprite borders stay VDP2 background
     int fb_stride = 512 * max(vdp1_scale, 1);
@@ -96,12 +207,11 @@ void main() {
         vec2 quv;
         if (!point_in_quad(uv_scr, pr, quv)) continue;
 
-        // If primitive has an HD PBR replacement texture in the atlas, check alpha & sample PBR maps
         if ((pr.flags & RF_FLAG_HAS_ATLAS) != 0u && atlas_size > 0) {
             vec2 auv = pr.atlas_rect.xy + clamp(quv, vec2(0.0), vec2(1.0)) * pr.atlas_rect.zw;
             vec4 rep_alb;
             SAMPLE_ATLAS_BILERP(ATLAS_ALBEDO, auv, rep_alb);
-            if (rep_alb.a < 0.25) continue; // transparent texel in replacement sprite
+            if (rep_alb.a < 0.25) continue;
             albedo = srgb_to_lin(rep_alb.rgb);
             vec4 raw_nrm;
             SAMPLE_ATLAS_BILERP(ATLAS_NORMAL, auv, raw_nrm);
@@ -119,39 +229,31 @@ void main() {
             emis_strength = pr.emissive * max(em.a, rf_luma(em.rgb));
             emis_rgb = srgb_to_lin(em.rgb) * max(pr.emissive, 1.0);
         } else {
-            if (!vdp1_occupied) continue; // transparent border of Saturn sprite -> fall through to VDP2
-            // Original Saturn sprite/polygon enhanced with reconstructed 3D normal + procedural micro-relief
+            if (!vdp1_occupied) continue;
+            if ((pr.flags & RF_FLAG_UI) != 0u) {
+                flags = RF_FLAG_UI;
+                z_depth = 0.02;
+                hit_prim = int(pi);
+                break;
+            }
             vec3 base_n = normalize(pr.normal);
-            float relief = ((pr.flags & RF_FLAG_QUAD_3D) != 0u) ? 1.45 : 0.95;
-            N = normalize(base_n + vec3(-sdx * relief, -sdy * relief, 0.0));
+            vec3 mp = metal_panel_normal(uv_scr);
+            float relief = ((pr.flags & RF_FLAG_QUAD_3D) != 0u) ? 2.0 : 1.1;
+            N = normalize(base_n + vec3(-sdx * relief, -sdy * relief, 0.0) + vec3(mp.xy * 0.35, 0.0));
             if (auto_pbr != 0) {
-                roughness = clamp(pr.roughness + (0.5 - c_lum) * 0.15, 0.08, 0.95);
+                roughness = clamp(pr.roughness + (0.5 - s_lum) * 0.14, 0.08, 0.92);
                 metallic = pr.metallic;
-                emis_strength = pr.emissive;
-            } else {
-                roughness = 0.45;
-                metallic = 0.15;
-                emis_strength = 0.0;
+                emis_strength = max(emis_strength, pr.emissive);
             }
             if ((pr.flags & RF_FLAG_EMISSIVE) != 0u) {
-                float hot = smoothstep(0.32, 0.85, c_lum);
-                emis_rgb = albedo * (emis_strength * (0.45 + 0.85 * hot));
-            } else if (auto_pbr != 0 && c_lum > 0.82 && (pr.flags & RF_FLAG_UI) == 0u) {
-                // Subtle cockpit / specular accent glow on hot pixels
-                emis_rgb = albedo * (c_lum - 0.80) * 1.8;
-                emis_strength = max(emis_strength, (c_lum - 0.80) * 1.8);
+                float hot = smoothstep(0.28, 0.85, s_lum);
+                emis_rgb = albedo * (max(emis_strength, 1.8) * (0.55 + 1.1 * hot));
             }
         }
         z_depth = pr.z_depth;
         flags = pr.flags;
         hit_prim = int(pi);
         break;
-    }
-
-    // Background bright neon/sun highlights also emit subtle glow when auto_pbr is enabled
-    if (hit_prim < 0 && auto_pbr != 0 && c_lum > 0.86) {
-        emis_rgb = albedo * (c_lum - 0.84) * 2.2;
-        emis_strength = (c_lum - 0.84) * 2.2;
     }
 
     imageStore(GBUF_ALBEDO, pix, vec4(albedo, metallic));
