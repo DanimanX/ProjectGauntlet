@@ -3,7 +3,7 @@
 
   # ProjectGauntlet
 
-  [![Version](https://img.shields.io/badge/Release-v0.1.1-00B4D8?style=flat-square)](https://github.com/DanimanX/ProjectGauntlet/releases/tag/v0.1.1)
+  [![Version](https://img.shields.io/badge/Release-v0.1.2-00B4D8?style=flat-square)](https://github.com/DanimanX/ProjectGauntlet/releases/tag/v0.1.2)
   [![Platform](https://img.shields.io/badge/Platform-Sega%20Saturn%20(SH--2)-1E40AF?style=flat-square)](#)
   [![Game](https://img.shields.io/badge/Game-Thunder%20Force%20V-0369A1?style=flat-square)](#)
   [![Language](https://img.shields.io/badge/Language-C%20%2F%20C%2B%2B%20%2F%20SH--2%20ASM-B91C1C?style=flat-square)](#)

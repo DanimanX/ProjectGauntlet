@@ -2,8 +2,8 @@ plugins {
     id("com.android.application")
 }
 
-val fhVersionName = (project.findProperty("fhVersionName") as String?) ?: "0.1.1"
-val fhVersionCode = ((project.findProperty("fhVersionCode") as String?) ?: "101").toInt()
+val fhVersionName = (project.findProperty("fhVersionName") as String?) ?: "0.1.2"
+val fhVersionCode = ((project.findProperty("fhVersionCode") as String?) ?: "102").toInt()
 val fhSdl3Src = (project.findProperty("fhSdl3Src") as String?)
     ?: System.getenv("FH_SDL3_SRC")
     ?: file("../../build-android/SDL3-3.4.0").absolutePath

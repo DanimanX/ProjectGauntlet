@@ -471,6 +471,7 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
         SDL_GPUBuffer* ro_buf[4] = {rf_prims_.b, rf_cells_.b, rf_indices_.b, fb_[v2->display_fb & 1].b};
         SDL_BindGPUComputeStorageBuffers(pass, 0, ro_buf, 4);
         const bool have_atlas = tex_pack_ && tex_pack_->atlas().initialized;
+        const int32_t active_stage = hints_.valid ? (int32_t)hints_.stage : 0;
         struct {
             int32_t w, h, src_w, src_h;
             int32_t nprims, auto_pbr, atlas_sz, frame_idx;
@@ -479,7 +480,7 @@ bool GpuVideo::run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, con
             full_w, full_h, out_w_, out_h_,
             (int32_t)scene_.prims().size(), reframe_.auto_pbr ? 1 : 0,
             have_atlas ? tex_pack_->atlas().dim : 0, rf_frame_idx_,
-            scale_, fb_h_, (int32_t)hints_.stage, 0
+            scale_, fb_h_, active_stage, 0
         };
         SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
         SDL_DispatchGPUCompute(pass, full_gx, full_gy, 1);
@@ -889,8 +890,9 @@ bool GpuVideo::render(SDL_GPUCommandBuffer* cb, const video_log_t* log) {
             SDL_BindGPUComputePipeline(pass, p_compose_);
             SDL_GPUBuffer* ro[4] = {v2vram_.b, cram_.b, regs_.b, fb_[v2->display_fb & 1].b};
             SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 4);
+            const int32_t v1_die_flags = (v2->vdp1_die ? 1 : 0) | ((reframe_.render_mode >= 1 && reframe_supported_) ? 2 : 0);
             struct { int32_t width, height, scale, disp_width, eight, fmv, dd_interlace, vdp1_die; } u{
-                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, v2->dd_interlace, v2->vdp1_die};
+                v2->width, v2->height, N, v2->disp_width, v2->eight, fmv_smooth_ ? 1 : 0, v2->dd_interlace, v1_die_flags};
             SDL_PushGPUComputeUniformData(cb, 0, &u, sizeof u);
             SDL_DispatchGPUCompute(pass, groups((uint32_t)out_w_, 64), (uint32_t)out_h_, 1);
             SDL_EndGPUComputePass(pass);

@@ -233,7 +233,9 @@ void main() {
             }
         }
     }
-    indirect += F_env * env_spec * (is_water ? 1.10 : 0.95);
+    // Suppress dielectric specular wash on pure-black space / void backgrounds so blacks stay deep
+    float spec_mask = (is_water || self_prim >= 0) ? 1.0 : smoothstep(0.004, 0.04, max(albedo.r, max(albedo.g, albedo.b)));
+    indirect += F_env * env_spec * (is_water ? 1.10 : 0.95) * spec_mask;
 
     // 4. Path-Traced Global Illumination (Mode 3: 1-2 stochastic diffuse/glossy bounces!)
     if (render_mode >= 3) {

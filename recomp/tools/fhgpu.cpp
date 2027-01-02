@@ -29,6 +29,7 @@ extern "C" {
 #include "video_replay.h"
 }
 #include "gpu_video.h"
+#include "telemetry.h"
 
 namespace fs = std::filesystem;
 
@@ -546,6 +547,8 @@ int main(int argc, char** argv) {
     size_t max_jobs = 0, max_entries = 0;
     std::vector<uint32_t> pic;
     std::vector<uint16_t> fbw;
+    GameTelemetry tel;
+    TelemetryReader treader;
     using clk = std::chrono::steady_clock;
     for (int f = 0; f < frames && !s->quit; f++) {
         uint16_t pad = 0xFFFF;
@@ -553,6 +556,18 @@ int main(int argc, char** argv) {
         saturn_set_pad(s, 0, pad);
         const auto t0 = clk::now();
         saturn_run_frame(s);
+        treader.update(s->wram_hi, tel, pad);
+        {
+            RfTelemetryHints rf_hints;
+            rf_hints.valid = tel.valid;
+            rf_hints.stage = tel.stage;
+            rf_hints.boss_phase = tel.boss_phase;
+            rf_hints.overweapon_active = tel.overweapon_active;
+            rf_hints.overweapon_energy = tel.overweapon_energy;
+            rf_hints.weapon_flare = tel.weapon_flare;
+            rf_hints.hit_flare = tel.hit_flare;
+            gpu.set_telemetry(rf_hints);
+        }
         vlog_sync(s);
         const auto t1 = clk::now();
         SDL_GPUCommandBuffer* cb = SDL_AcquireGPUCommandBuffer(dev);

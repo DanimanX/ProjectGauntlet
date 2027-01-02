@@ -36,7 +36,13 @@ void ReFrameScene::extract(const video_log_t* log, int screen_w, int screen_h,
     if (!log || screen_w <= 0 || screen_h <= 0) return;
 
     // Stage-aware lighting atmosphere (Thunder Force V stages)
-    if (hints.boss_phase) {
+    if (!hints.valid) {
+        // Title screen, menus, cutscenes: deep-space contrast with crisp metallic key light
+        sun_dir[0] = 0.45f; sun_dir[1] = -0.45f; sun_dir[2] = 0.77f;
+        sun_color[0] = 1.05f; sun_color[1] = 1.00f; sun_color[2] = 1.08f;
+        sky_color[0] = 0.14f; sky_color[1] = 0.18f; sky_color[2] = 0.28f;
+        ground_color[0] = 0.08f; ground_color[1] = 0.10f; ground_color[2] = 0.16f;
+    } else if (hints.boss_phase) {
         sun_dir[0] = 0.35f; sun_dir[1] = -0.45f; sun_dir[2] = 0.82f;
         sun_color[0] = 1.15f; sun_color[1] = 0.82f; sun_color[2] = 0.72f;
         sky_color[0] = 0.24f; sky_color[1] = 0.10f; sky_color[2] = 0.22f;

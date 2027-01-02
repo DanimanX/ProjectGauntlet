@@ -93,7 +93,7 @@ void main() {
     // Optional live split-screen compare (left = Original nearest Saturn, right = Re:Frame)
     if (compare_split > 0 && pix.x < compare_split) {
         ivec2 spix = clamp(ivec2(uv * vec2(float(src_w), float(src_h))), ivec2(0), ivec2(src_w - 1, src_h - 1));
-        vec4 orig = texelFetch(SRC_ORIG, spix, 0);
+        vec4 orig = vec4(texelFetch(SRC_ORIG, spix, 0).rgb, 1.0);
         if (abs(pix.x - compare_split) <= 2) orig = vec4(0.0, 0.96, 1.0, 1.0);
         imageStore(FINAL_OUT, pix, orig);
         return;
@@ -127,7 +127,10 @@ void main() {
     float sun_vis = (render_mode >= 2) ? clamp(rt.a, 0.18, 1.0) : 1.0;
 
     // 2. Full-Resolution (1080p/2K/4K) Cook-Torrance GGX Direct Sun + Ambient Hemisphere
-    vec3 Lo = eval_pbr(N, V, L_sun, albedo, roughness, metallic) * sun_color_int.rgb * (sun_color_int.w * 1.25) * sun_vis;
+    float void_mask = (z_depth > 0.93 && (flags & 16u) == 0u)
+        ? smoothstep(0.002, 0.03, max(albedo.r, max(albedo.g, albedo.b)))
+        : 1.0;
+    vec3 Lo = eval_pbr(N, V, L_sun, albedo, roughness, metallic) * sun_color_int.rgb * (sun_color_int.w * 1.25) * sun_vis * void_mask;
 
     // Ambient fill balanced for daylight/orbital clarity (no dark mud, no flat washout)
     vec3 env_diff = mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * sky_color.w;
