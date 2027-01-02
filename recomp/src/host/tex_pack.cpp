@@ -234,13 +234,34 @@ void TexPack::set_tier(int tier) {
     }
 }
 
+static bool dir_has_pack_files(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = entry.path().extension().string();
+        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        if (ext == ".png" || ext == ".ini" || ext == ".json") return true;
+    }
+    return false;
+}
+
 std::string TexPack::active_pack_dir() const {
     std::error_code ec;
     const char* suffix = (tex_tier == RF_TEX_4K) ? "4k" : ((tex_tier == RF_TEX_2K) ? "2k" : "1080p");
-    // Check pack_dir/<tier> (e.g. textures/4k) and pack_dir_<tier> (e.g. textures_4k) before fallback pack_dir
+    // Prefer populated pack_dir/<tier> (e.g. textures/4k) and pack_dir_<tier> (e.g. textures_4k),
+    // then root pack_dir (textures/), then any populated sibling tier (important on Android where
+    // textures/{1080p,2k,4k}/ are pre-created in external storage).
     const fs::path sub = fs::path(pack_dir) / suffix;
-    if (fs::is_directory(sub, ec)) return sub.string();
+    if (dir_has_pack_files(sub)) return sub.string();
     const fs::path sib = pack_dir + "_" + suffix;
+    if (dir_has_pack_files(sib)) return sib.string();
+    if (dir_has_pack_files(pack_dir)) return pack_dir;
+    for (const char* alt : {"4k", "2k", "1080p"}) {
+        const fs::path p = fs::path(pack_dir) / alt;
+        if (dir_has_pack_files(p)) return p.string();
+    }
+    if (fs::is_directory(sub, ec)) return sub.string();
     if (fs::is_directory(sib, ec)) return sib.string();
     return pack_dir;
 }

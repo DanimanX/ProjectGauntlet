@@ -3,7 +3,7 @@
 
   # ProjectGauntlet
 
-  [![Version](https://img.shields.io/badge/Release-v0.1.0-00B4D8?style=flat-square)](https://github.com/DanimanX/ProjectGauntlet/releases/tag/v0.1.0)
+  [![Version](https://img.shields.io/badge/Release-v0.1.1-00B4D8?style=flat-square)](https://github.com/DanimanX/ProjectGauntlet/releases/tag/v0.1.1)
   [![Platform](https://img.shields.io/badge/Platform-Sega%20Saturn%20(SH--2)-1E40AF?style=flat-square)](#)
   [![Game](https://img.shields.io/badge/Game-Thunder%20Force%20V-0369A1?style=flat-square)](#)
   [![Language](https://img.shields.io/badge/Language-C%20%2F%20C%2B%2B%20%2F%20SH--2%20ASM-B91C1C?style=flat-square)](#)
@@ -66,7 +66,7 @@
 
 - **1080p / 2K / 4K Multi-Tier HD PBR Texture Packs (`textures/{1080p,2k,4k}/`)**: VDP1 sprites and 3D polygons are individually hashed (FNV-1a over VRAM + CRAM) and preloaded into a 4-layer GPU PBR atlas (`<hash>.png` / `_albedo.png`, `_normal.png`, `_roughness.png`, `_metallic.png`, `_emissive.png` + `materials.ini`). Use `--dump-textures DIR` to export unique RGBA PNG sprites with `manifest.csv` and [`recomp/tools/build_pbr_pack.py`](recomp/tools/build_pbr_pack.py) to generate 1080p, 2K, and 4K PBR packs from your dumped disc assets.
 - **Decoupled Full-Res G-Buffer + Adaptive RT/PT + Joint-Bilateral Composite**: Full 1080p/2K/4K textures, volumetric cloud de-quantization, and animated Gerstner ocean waves run at full output resolution while ray-traced soft shadows, glossy reflections, and 1–2 bounce stochastic Path Traced Global Illumination trace and denoise (SVGF-lite) at adaptive resolution to stay locked above **60 FPS even at 4K**.
-- **Cross-Platform & Bit-Exact Safe**: Runs natively on **Vulkan SPIR-V** (Linux/Windows) and **Apple Metal MSL** (macOS) via SDL3 `SDL_GPU`, while keeping 1× Original mode bit-exact and `--software-video` fallback intact.
+- **Cross-Platform & Bit-Exact Safe**: Runs natively on **Vulkan SPIR-V** (Linux, Windows, and Android `arm64-v8a` including Snapdragon Adreno & MediaTek Dimensity Mali/Immortalis) and **Apple Metal MSL** (macOS) via SDL3 `SDL_GPU`, while keeping 1× Original mode bit-exact and `--software-video` / older mobile GPU fallback intact.
 
 Static decompilation and native PC static recompilation workspace for **Thunder Force V**
 on the **Sega Saturn** (Dual Hitachi SH-2, big-endian, 1997, Technosoft).

@@ -5,13 +5,13 @@
 // at 1080p, 2K, and 4K. Outputs decoupled:
 //   RGB = Ray-Traced Glossy Reflections + Path-Traced 1-2 Bounce GI + Dynamic Point Lights
 //   A   = Ray-Traced Directional Sun Soft Shadow Visibility (0.18..1.0)
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(set = 0, binding = 0, rgba8)   uniform readonly image2D GBUF_ALBEDO;
-layout(set = 0, binding = 1, rgba8)   uniform readonly image2D GBUF_NORMAL;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D GBUF_META;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_EMIS;
-layout(set = 0, binding = 4, rgba8)   uniform readonly image2D SRC_IMG;
+layout(set = 0, binding = 0) uniform sampler2D GBUF_ALBEDO;
+layout(set = 0, binding = 1) uniform sampler2D GBUF_NORMAL;
+layout(set = 0, binding = 2) uniform sampler2D GBUF_META;
+layout(set = 0, binding = 3) uniform sampler2D GBUF_EMIS;
+layout(set = 0, binding = 4) uniform sampler2D SRC_IMG;
 layout(std430, set = 0, binding = 5) readonly buffer PrimsBuf { vec4 PRIMS[]; };
 layout(std430, set = 0, binding = 6) readonly buffer GridCellsBuf { uvec2 GRID_CELLS[]; };
 layout(std430, set = 0, binding = 7) readonly buffer GridIdxBuf { uint GRID_IDX[]; };
@@ -118,7 +118,7 @@ float trace_shadow(vec3 ro, vec3 rd, float t_max, int ignore_prim, int max_steps
 vec3 shade_hit(RfPrim pr, vec3 hit_pos, vec3 V_ray) {
     ivec2 hpix = clamp(ivec2(hit_pos.xy * vec2(float(src_w), float(src_h))),
                        ivec2(0), ivec2(src_w - 1, src_h - 1));
-    vec3 scr_alb = srgb_to_lin(imageLoad(SRC_IMG, hpix).rgb);
+    vec3 scr_alb = srgb_to_lin(texelFetch(SRC_IMG, hpix, 0).rgb);
     vec3 alb = mix(pr.color, scr_alb, 0.75);
     vec3 N = normalize(pr.normal);
     vec3 rad = alb * (mix(ground_color.rgb, sky_color.rgb, 0.5 + 0.5 * N.z) * 0.55);
@@ -136,9 +136,9 @@ void main() {
     vec2 uv = (vec2(rpix) + 0.5) / vec2(float(rt_w), float(rt_h));
     ivec2 fpix = clamp(ivec2(uv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
 
-    vec4 g_alb  = imageLoad(GBUF_ALBEDO, fpix);
-    vec4 g_norm = imageLoad(GBUF_NORMAL, fpix);
-    vec4 g_meta = imageLoad(GBUF_META, fpix);
+    vec4 g_alb  = texelFetch(GBUF_ALBEDO, fpix, 0);
+    vec4 g_norm = texelFetch(GBUF_NORMAL, fpix, 0);
+    vec4 g_meta = texelFetch(GBUF_META, fpix, 0);
 
     uint flags = uint(g_meta.z + 0.5);
     if ((flags & RF_FLAG_UI) != 0u) {
@@ -210,11 +210,11 @@ void main() {
             float dy_w = max(0.0, uv.y - horizon);
             vec2 ruv = vec2(uv.x + N.x * 0.032, clamp(horizon - dy_w * 0.85 + N.y * 0.025, 0.10, horizon - 0.005));
             ivec2 m_fpix = clamp(ivec2(ruv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
-            uint m_flags = uint(imageLoad(GBUF_META, m_fpix).z + 0.5);
+            uint m_flags = uint(texelFetch(GBUF_META, m_fpix, 0).z + 0.5);
             bool skip_hud = ((m_flags & RF_FLAG_UI) != 0u) || (ruv.y < 0.14) || (ruv.x < 0.27 && ruv.y < 0.34);
             vec3 refl = skip_hud
                 ? sample_env(R_dir)
-                : (srgb_to_lin(imageLoad(GBUF_ALBEDO, m_fpix).rgb) * 0.95 + imageLoad(GBUF_EMIS, m_fpix).rgb * 1.15);
+                : (srgb_to_lin(texelFetch(GBUF_ALBEDO, m_fpix, 0).rgb) * 0.95 + texelFetch(GBUF_EMIS, m_fpix, 0).rgb * 1.15);
             // Glinting solar specular shimmer across ocean waves
             float sun_glint = pow(max(dot(R_dir, L_sun), 0.0), 48.0) * 1.85;
             float fresnel = clamp(0.28 + 0.56 * pow(1.0 - clamp(dy_w * 1.8, 0.0, 1.0), 2.0) + abs(N.x) * 0.30, 0.24, 0.88);
@@ -258,8 +258,8 @@ void main() {
             } else {
                 // Collect sky/ocean/emissive bounce from screen neighborhood
                 vec2 buv = clamp(uv + bdir.xy * (0.09 + 0.12 * rand01(seed)), vec2(0.02), vec2(0.98));
-                ivec2 b_fpix = ivec2(buv * vec2(float(full_w), float(full_h)));
-                vec3 b_emis = imageLoad(GBUF_EMIS, b_fpix).rgb;
+                ivec2 b_fpix = clamp(ivec2(buv * vec2(float(full_w), float(full_h))), ivec2(0), ivec2(full_w - 1, full_h - 1));
+                vec3 b_emis = texelFetch(GBUF_EMIS, b_fpix, 0).rgb;
                 gi += throughput * (b_emis * 0.75 + sample_env(bdir) * 0.48);
                 break;
             }

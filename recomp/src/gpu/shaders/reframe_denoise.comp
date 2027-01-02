@@ -1,12 +1,12 @@
 #version 450
 // ProjectGauntlet Re:Frame — Adaptive-Resolution SVGF-lite Temporal + 5x5 À-Trous Denoiser.
 // Denoises both indirect GI/reflections (RGB) and ray-traced soft shadow visibility (A).
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RAD_IN;
-layout(set = 0, binding = 1, rgba16f) uniform readonly image2D HIST_IN;
-layout(set = 0, binding = 2, rgba8)   uniform readonly image2D GBUF_NORMAL;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;
+layout(set = 0, binding = 0) uniform sampler2D RAD_IN;
+layout(set = 0, binding = 1) uniform sampler2D HIST_IN;
+layout(set = 0, binding = 2) uniform sampler2D GBUF_NORMAL;
+layout(set = 0, binding = 3) uniform sampler2D GBUF_META;
 
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D DENOISED_OUT;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D HIST_OUT;
@@ -28,9 +28,9 @@ void main() {
     ivec2 rpix = ivec2(gl_GlobalInvocationID.xy);
     if (rpix.x >= rt_w || rpix.y >= rt_h) return;
 
-    vec4 cur = imageLoad(RAD_IN, rpix);
+    vec4 cur = texelFetch(RAD_IN, rpix, 0);
     ivec2 fpix = to_full(rpix);
-    vec4 meta = imageLoad(GBUF_META, fpix);
+    vec4 meta = texelFetch(GBUF_META, fpix, 0);
     uint flags = uint(meta.z + 0.5);
 
     if ((flags & 1u) != 0u || render_mode <= 1) {
@@ -39,7 +39,7 @@ void main() {
         return;
     }
 
-    vec3 c_norm = normalize(imageLoad(GBUF_NORMAL, fpix).xyz * 2.0 - 1.0);
+    vec3 c_norm = normalize(texelFetch(GBUF_NORMAL, fpix, 0).xyz * 2.0 - 1.0);
     float c_z = meta.x;
     float c_lum = luma(cur.rgb);
 
@@ -57,11 +57,11 @@ void main() {
             if (dx == 0 && dy == 0) continue;
             ivec2 q = clamp(rpix + ivec2(dx * step_sz, dy * step_sz), ivec2(0), ivec2(rt_w - 1, rt_h - 1));
             ivec2 qf = to_full(q);
-            vec4 q_meta = imageLoad(GBUF_META, qf);
+            vec4 q_meta = texelFetch(GBUF_META, qf, 0);
             if ((uint(q_meta.z + 0.5) & 1u) != 0u) continue;
 
-            vec4 q_rad = imageLoad(RAD_IN, q);
-            vec3 q_norm = normalize(imageLoad(GBUF_NORMAL, qf).xyz * 2.0 - 1.0);
+            vec4 q_rad = texelFetch(RAD_IN, q, 0);
+            vec3 q_norm = normalize(texelFetch(GBUF_NORMAL, qf, 0).xyz * 2.0 - 1.0);
             float q_z = q_meta.x;
 
             if (abs(dx) <= 1 && abs(dy) <= 1) {
@@ -83,7 +83,7 @@ void main() {
     vec4 spatial = sum / max(wsum, 1e-4);
     vec4 mean = m1 / count;
     vec4 stddev = sqrt(max(m2 / count - mean * mean, vec4(0.0)));
-    vec4 hist = imageLoad(HIST_IN, rpix);
+    vec4 hist = texelFetch(HIST_IN, rpix, 0);
     vec4 clamped_hist = clamp(hist, max(vec4(0.0), mean - stddev * 1.4), mean + stddev * 1.4);
 
     float alpha = (frame_idx <= 1) ? 1.0 : clamp(temporal_alpha, 0.20, 1.0);

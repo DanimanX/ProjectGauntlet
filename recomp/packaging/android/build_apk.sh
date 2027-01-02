@@ -12,18 +12,36 @@ VCODE="$(echo "$VERSION" | awk -F. '{printf "%d", $1*10000 + $2*100 + $3}')"
 
 # Locate JDK 17+
 if [ -z "${JAVA_HOME:-}" ] || ! "$JAVA_HOME/bin/java" -version 2>&1 | grep -qE '"(17|21|2[0-9])\.'; then
-  for j in /usr/lib/jvm/java-17-openjdk /usr/lib/jvm/java-21-openjdk /usr/lib/jvm/java-17-openjdk-amd64; do
+  if [ -x /usr/libexec/java_home ]; then
+    for v in 17 21 23 25; do
+      cand="$(/usr/libexec/java_home -v "$v" 2>/dev/null || true)"
+      if [ -n "$cand" ] && [ -x "$cand/bin/java" ]; then
+        export JAVA_HOME="$cand"
+        break
+      fi
+    done
+  fi
+  for j in \
+    /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home \
+    /usr/lib/jvm/java-17-openjdk \
+    /usr/lib/jvm/java-21-openjdk \
+    /usr/lib/jvm/java-17-openjdk-amd64; do
     if [ -x "$j/bin/java" ]; then
       export JAVA_HOME="$j"
       break
     fi
   done
 fi
-export PATH="$JAVA_HOME/bin:$PATH"
+if [ -n "${JAVA_HOME:-}" ]; then
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
 
 # Locate Android SDK
 if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
   for s in \
+    "$HOME/Library/Android/sdk" \
     "$HOME/Android/Sdk" \
     "/opt/android-sdk" \
     "/PROCESOS/ReplicantSynthAndroid/.toolchain/android-sdk"; do

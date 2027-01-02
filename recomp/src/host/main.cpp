@@ -37,6 +37,7 @@ extern "C" {
 #include "subtitles.h"
 #include "tex_pack.h"
 #ifdef __ANDROID__
+#include <android/log.h>
 #include <jni.h>
 #endif
 #ifdef __SWITCH__
@@ -144,6 +145,28 @@ static void android_extract_asset(const char* asset_rel, const fs::path& dst) {
 }
 #endif
 
+#ifdef __ANDROID__
+#include <cstdarg>
+static void fh_log_info(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    std::fprintf(stderr, "%s\n", buf);
+    __android_log_print(ANDROID_LOG_INFO, "ProjectGauntlet", "%s", buf);
+}
+#else
+#include <cstdarg>
+static void fh_log_info(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    std::fputc('\n', stderr);
+    va_end(ap);
+}
+#endif
+
 static void enter_data_dir(int& argc, char**& argv) {
 #ifdef __ANDROID__
     std::error_code ec;
@@ -155,6 +178,9 @@ static void enter_data_dir(int& argc, char**& argv) {
         fs::create_directories(dir / "disc", ec);
         fs::create_directories(dir / "bios", ec);
         fs::create_directories(dir / "states", ec);
+        fs::create_directories(dir / "textures/1080p", ec);
+        fs::create_directories(dir / "textures/2k", ec);
+        fs::create_directories(dir / "textures/4k", ec);
         fs::create_directories(dir / "assets/bezel", ec);
         android_extract_asset("bezel/gauntlet_16x9.ini", dir / "assets/bezel/gauntlet_16x9.ini");
         android_extract_asset("bezel/gauntlet_16x9.jpg", dir / "assets/bezel/gauntlet_16x9.jpg");
@@ -548,11 +574,28 @@ static SDL_Renderer* create_renderer(SDL_Window* win, const std::string& pref, v
     *gpu_dev = nullptr;
 #ifdef FH_HAVE_GPU
     if (pref == "auto" || pref == "gpu" || pref == "vulkan" || pref == "metal" || pref == "direct3d12") {
-        SDL_GPUShaderFormat fmts = SDL_GPU_SHADERFORMAT_SPIRV;
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
 #ifdef FH_HAVE_MSL
-        fmts |= SDL_GPU_SHADERFORMAT_MSL;
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
 #endif
-        if (SDL_GPUDevice* dev = SDL_CreateGPUDevice(fmts, false, nullptr)) {
+        // Relax optional desktop Vulkan features unused by our compute pipeline so
+        // Snapdragon (Adreno) and MediaTek Dimensity (ARM Mali / Immortalis) initialize cleanly.
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
+#ifdef __ANDROID__
+        // On Android, require hardware Vulkan acceleration (Adreno / Mali / Immortalis / Xclipse);
+        // otherwise fall back cleanly to our native software renderer rather than a CPU Vulkan driver.
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN, true);
+#endif
+        if (pref == "vulkan" || pref == "metal" || pref == "direct3d12") {
+            SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, pref.c_str());
+        }
+        SDL_GPUDevice* dev = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (dev) {
             ren = SDL_CreateGPURenderer(dev, win);
             if (ren) {
                 /* Cap swapchain frames-in-flight to 1 (default 2) to eliminate 1-2 frames
@@ -561,10 +604,10 @@ static SDL_Renderer* create_renderer(SDL_Window* win, const std::string& pref, v
                 *gpu_dev = (void*)dev;
                 return ren;
             }
-            std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
+            fh_log_info("GPU renderer failed: %s (falling back to software renderer)", SDL_GetError());
             SDL_DestroyGPUDevice(dev);
         } else {
-            std::fprintf(stderr, "GPU device: %s (using the software picture)\n", SDL_GetError());
+            fh_log_info("GPU device unavailable: %s (falling back to software renderer)", SDL_GetError());
         }
     }
 #endif
@@ -795,6 +838,12 @@ int main(int argc, char** argv) {
     TexPack tex_pack;
     if (dump_tex_dir) tex_pack.dump_dir = dump_tex_dir;
     if (tex_pack_dir) tex_pack.pack_dir = tex_pack_dir;
+#ifdef __ANDROID__
+    else if (!g_data_dir.empty()) {
+        tex_pack.pack_dir = (fs::path(g_data_dir) / "textures").string();
+    }
+    fh_log_info("textures: external storage root %s (tiers: 1080p, 2k, 4k)", tex_pack.pack_dir.c_str());
+#endif
     auto sync_machine_settings = [&]() {
         sat->cdb.fast = st.fast_cd ? 1 : 0;
         cdda_player.enabled = st.cdda_replace;
@@ -858,17 +907,23 @@ int main(int argc, char** argv) {
     GpuHost gh;
     gh.dev = (SDL_GPUDevice*)gpu_dev;
     if (gh.dev && !gh.start(sat, st, &tex_pack)) {
-        std::fprintf(stderr, "GPU renderer: %s (using the software picture)\n", SDL_GetError());
+        fh_log_info("GPU compute init failed: %s (falling back cleanly to software video)", SDL_GetError());
         gh.release();
     }
-    if (gh.on()) std::fprintf(stderr, "video: GPU (%s), %dx\n", SDL_GetGPUDeviceDriver(gh.dev), gh.video.scale());
-    else
+    if (gh.on()) {
+        SDL_PropertiesID dprops = SDL_GetGPUDeviceProperties(gh.dev);
+        const char* dname = dprops ? SDL_GetStringProperty(dprops, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown") : "unknown";
+        const char* drv = SDL_GetGPUDeviceDriver(gh.dev);
+        fh_log_info("video: GPU (%s — %s), %dx, Re:Frame PBR/RT/PT=%s",
+                    drv ? drv : "unknown", dname ? dname : "unknown", gh.video.scale(),
+                    gh.video.reframe_supported() ? "ready" : "unsupported");
+    } else
 #endif
 #if defined(__SWITCH__) && defined(FH_SWITCH_VULKAN)
     if (sw_vk.active()) std::fprintf(stderr, "video: Turbo Switch Vulkan (%dx%d)\n", sw_vk.output_width(), sw_vk.output_height());
     else
 #endif
-        std::fprintf(stderr, "video: software, renderer %s\n", SDL_GetRendererName(ren));
+        fh_log_info("video: software, renderer %s", SDL_GetRendererName(ren));
 
     Frame fr;
     if (!fr.bezel.load(asset_dirs(argv[0]), "gauntlet_16x9"))
@@ -1132,6 +1187,7 @@ int main(int argc, char** argv) {
     long rec_n = 0;                            // --record-fps: pictures written so far
 
     bool menu_was = false;
+    bool app_backgrounded = false;
 #if !defined(RG_SDL2) && !defined(__ANDROID__)
     Uint64 last_pres_end = 0;
     double period_ms_ema = 16.67;
@@ -1212,6 +1268,19 @@ int main(int argc, char** argv) {
                 if (sc > 0 && sc < SDL_SCANCODE_COUNT) g_keys[sc] = e.type == SDL_EVENT_KEY_DOWN;
             }
             if (e.type == SDL_EVENT_QUIT) running = false;
+#ifdef __ANDROID__
+            else if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+                app_backgrounded = true;
+                touch_pad.clear();
+                if (audio) rg_audio_pause(audio, true);
+#ifdef FH_HAVE_GPU
+                if (gh.dev) SDL_WaitForGPUIdle(gh.dev);
+#endif
+            } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                app_backgrounded = false;
+                if (audio && !menu) { rg_audio_pause(audio, false); audio_fade_in = true; }
+            }
+#endif
             else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
                 if (SDL_Gamepad* g = SDL_OpenGamepad(RG_EV_PAD_WHICH(e))) pads.push_back(g);
             } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -1329,12 +1398,22 @@ int main(int argc, char** argv) {
             if (!menu) std::memset(g_keys, 0, sizeof g_keys);
             menu_was = menu;
         }
+        if (app_backgrounded) {
+            SDL_Delay(16);
+            continue;
+        }
         const Uint64 tf0 = SDL_GetTicksNS();
         Uint64 t_emu_ns = 0, t_aud_ns = 0, t_draw_ns = 0, t_pres_ns = 0;
+        const int due = menu ? 0 : frames_due();
+#if defined(__ANDROID__) && !defined(RG_SDL2)
+        if (due == 0 && !menu && !benchmark && !rec_dir) {
+            SDL_Delay(1);
+            continue;
+        }
+#endif
 #ifdef FH_HAVE_GPU
         SDL_GPUCommandBuffer* gcb = gh.on() ? SDL_AcquireGPUCommandBuffer(gh.dev) : nullptr;
 #endif
-        const int due = menu ? 0 : frames_due();
 #ifdef RG_SDL2
         if (due == 0 && !menu && !benchmark && !rec_dir) {
             SDL_Delay(1);
@@ -1411,12 +1490,6 @@ int main(int argc, char** argv) {
             emu_kick(np0, nhp1, np1);
         }
 #else
-#ifdef __ANDROID__
-        if (due == 0 && !menu && !benchmark && !rec_dir) {
-            SDL_Delay(1);
-            continue;
-        }
-#endif
         for (int k = 0; k < due && running; k++) {
             const uint16_t tmask = touch_pad.active_mask(cur_ow, cur_oh, st.touch_controls && !menu);
             const uint16_t padw = (uint16_t)(read_pad_port(pads, st, 0) & (uint16_t)~tmask);

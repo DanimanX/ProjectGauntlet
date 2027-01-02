@@ -57,10 +57,12 @@ jobs:
         with: { name: windows, path: dist/* }
 
   macos:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install ninja glslang spirv-cross
       - name: App
         run: recomp/packaging/macos/make_app.sh dist
@@ -116,10 +118,11 @@ jobs:
           SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMGR" --licenses >/dev/null || true
           "$SDKMGR" "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
-      - name: Build Android APK (arm64-v8a)
+      - name: Build Android APK (arm64-v8a + Vulkan Re:Frame SPIR-V)
         run: |
           recomp/packaging/android/build_apk.sh
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose dist/*-android-arm64.apk
+          unzip -p dist/*-android-arm64.apk lib/arm64-v8a/libmain.so | strings | grep -q "Re:Frame PBR/RT/PT"
       - uses: actions/upload-artifact@v4
         with: { name: android, path: dist/*-android-arm64.apk }
 
@@ -139,5 +142,5 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "ProjectGauntlet ${GITHUB_REF_NAME}" \
-              --notes "ProjectGauntlet ${GITHUB_REF_NAME} — Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), Nintendo Switch (.nro with Turbo Switch Vulkan), and Android (arm64-v8a APK). New in v0.1.0: Re:Frame Next-Gen GPU Pipeline (Vulkan SPIR-V & Apple Metal MSL) with 1080p/2K/4K HD PBR Texture Packs, per-primitive VDP1 texture hashing & PNG dumper, real-time Ray Tracing (soft shadows + glossy ocean/hull reflections), 1-2 bounce Path Tracing (GI + SVGF-lite denoiser) running at 60+ FPS across 1080p/2K/4K, live F8/F9 toggles, plus M2 ShotTriggers 16:9 gadget bezel, Audio Remaster DSP, save states, and full rebinding. Bring your own disc: nothing from the game is included."
+              --notes "ProjectGauntlet ${GITHUB_REF_NAME} — Thunder Force V (Sega Saturn, Japan T-1811G) for PC, Linux handhelds (PortMaster), Nintendo Switch (.nro with Turbo Switch Vulkan), and Android (arm64-v8a APK with Vulkan SPIR-V Re:Frame GPU). New in v0.1.1: Android Vulkan Re:Frame PBR / Ray Tracing / Path Tracing support for Snapdragon (Adreno 730/740/750/830) and MediaTek Dimensity (ARM Mali-G710/G715 / Immortalis-G720/G925), Vulkan 1.0 compliant <=4 storage-image sampler2D compute shaders, external storage textures/{1080p,2k,4k}/ mapping, and clean automatic software fallback on older GPUs. Bring your own disc: nothing from the game is included."
           fi

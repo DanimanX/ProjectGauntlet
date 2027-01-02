@@ -2,14 +2,14 @@
 #extension GL_GOOGLE_include_directive : require
 // ProjectGauntlet Re:Frame — Full-Resolution (1080p / 2K / 4K) Joint-Bilateral RT/PT Composite,
 // Full-Res Cook-Torrance Direct PBR, Controlled Anamorphic Bloom & ACES Filmic Tonemap.
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(set = 0, binding = 0, rgba16f) uniform readonly image2D RT_DENOISED; // adaptive rt_w x rt_h
-layout(set = 0, binding = 1, rgba8)   uniform readonly image2D GBUF_ALBEDO; // full_w x full_h
-layout(set = 0, binding = 2, rgba8)   uniform readonly image2D GBUF_NORMAL; // full_w x full_h
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D GBUF_META;   // full_w x full_h
-layout(set = 0, binding = 4, rgba16f) uniform readonly image2D GBUF_EMIS;   // full_w x full_h
-layout(set = 0, binding = 5, rgba8)   uniform readonly image2D SRC_ORIG;    // src_w x src_h
+layout(set = 0, binding = 0) uniform sampler2D RT_DENOISED; // adaptive rt_w x rt_h
+layout(set = 0, binding = 1) uniform sampler2D GBUF_ALBEDO; // full_w x full_h
+layout(set = 0, binding = 2) uniform sampler2D GBUF_NORMAL; // full_w x full_h
+layout(set = 0, binding = 3) uniform sampler2D GBUF_META;   // full_w x full_h
+layout(set = 0, binding = 4) uniform sampler2D GBUF_EMIS;   // full_w x full_h
+layout(set = 0, binding = 5) uniform sampler2D SRC_ORIG;    // src_w x src_h
 
 layout(set = 1, binding = 0, rgba8)   uniform writeonly image2D FINAL_OUT;
 
@@ -67,12 +67,12 @@ vec4 upsample_rt(vec2 uv, float c_z, vec3 c_n) {
     for (int k = 0; k < 4; k++) {
         vec2 quv = (vec2(pts[k]) + 0.5) / vec2(float(rt_w), float(rt_h));
         ivec2 qf = clamp(ivec2(quv * vec2(float(width), float(height))), ivec2(0), ivec2(width - 1, height - 1));
-        vec4 qm = imageLoad(GBUF_META, qf);
-        vec3 qn = normalize(imageLoad(GBUF_NORMAL, qf).xyz * 2.0 - 1.0);
+        vec4 qm = texelFetch(GBUF_META, qf, 0);
+        vec3 qn = normalize(texelFetch(GBUF_NORMAL, qf, 0).xyz * 2.0 - 1.0);
         float wz = exp(-abs(c_z - qm.x) * 28.0);
         float wn = pow(max(dot(c_n, qn), 0.0), 6.0);
         float w = bw[k] * wz * wn + 1e-4;
-        acc += imageLoad(RT_DENOISED, pts[k]) * w;
+        acc += texelFetch(RT_DENOISED, pts[k], 0) * w;
         wsum += w;
     }
     return acc / wsum;
@@ -80,7 +80,7 @@ vec4 upsample_rt(vec2 uv, float c_z, vec3 c_n) {
 
 vec3 sample_emis_bloom(ivec2 p) {
     ivec2 c = clamp(p, ivec2(0), ivec2(width - 1, height - 1));
-    vec4 e = imageLoad(GBUF_EMIS, c);
+    vec4 e = texelFetch(GBUF_EMIS, c, 0);
     return e.rgb * clamp(e.a, 0.0, 2.5);
 }
 
@@ -93,16 +93,16 @@ void main() {
     // Optional live split-screen compare (left = Original nearest Saturn, right = Re:Frame)
     if (compare_split > 0 && pix.x < compare_split) {
         ivec2 spix = clamp(ivec2(uv * vec2(float(src_w), float(src_h))), ivec2(0), ivec2(src_w - 1, src_h - 1));
-        vec4 orig = imageLoad(SRC_ORIG, spix);
+        vec4 orig = texelFetch(SRC_ORIG, spix, 0);
         if (abs(pix.x - compare_split) <= 2) orig = vec4(0.0, 0.96, 1.0, 1.0);
         imageStore(FINAL_OUT, pix, orig);
         return;
     }
 
-    vec4 g_alb  = imageLoad(GBUF_ALBEDO, pix);
-    vec4 g_norm = imageLoad(GBUF_NORMAL, pix);
-    vec4 g_meta = imageLoad(GBUF_META, pix);
-    vec4 g_emis = imageLoad(GBUF_EMIS, pix);
+    vec4 g_alb  = texelFetch(GBUF_ALBEDO, pix, 0);
+    vec4 g_norm = texelFetch(GBUF_NORMAL, pix, 0);
+    vec4 g_meta = texelFetch(GBUF_META, pix, 0);
+    vec4 g_emis = texelFetch(GBUF_EMIS, pix, 0);
 
     uint flags = uint(g_meta.z + 0.5);
     if ((flags & 1u) != 0u) {

@@ -55,6 +55,7 @@ public:
 
     SDL_GPUTexture* post(SDL_GPUCommandBuffer* cb, int xbr_scale, int crt, int crt_w, int crt_h, int& w, int& h);
 
+    bool reframe_supported() const { return reframe_supported_; }
     SDL_GPUTexture* output() const { return (reframe_active_ && rf_final_) ? rf_final_ : out_; }
     SDL_GPUTexture* original_output() const { return out_; }
     int out_w() const { return (reframe_active_ && rf_final_) ? rf_w_ : out_w_; }
@@ -75,14 +76,17 @@ private:
     bool ensure(Buf& b, uint32_t bytes, SDL_GPUBufferUsageFlags usage);
     bool ensure_output(int w, int h);
     bool ensure_tex(SDL_GPUTexture*& t, int& tw, int& th, int w, int h,
-                    SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+                    SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                    SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                                                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
+                                                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     void compute_target_dims(int src_w, int src_h, int& dst_w, int& dst_h, int& rt_w, int& rt_h) const;
     bool ensure_reframe_targets(int full_w, int full_h, int rt_w, int rt_h);
     bool ensure_atlas_textures(SDL_GPUCommandBuffer* cb);
     bool run_reframe(SDL_GPUCommandBuffer* cb, const video_log_t* log, const vlog_v2_t* v2);
-    SDL_GPUComputePipeline* make_pipeline(const uint8_t* code, size_t size, uint32_t ro_textures, uint32_t ro_buffers,
-                                          uint32_t rw_buffers, uint32_t rw_textures, uint32_t uniforms,
-                                          uint32_t tx, uint32_t ty);
+    SDL_GPUComputePipeline* make_pipeline(const uint8_t* code, size_t size, uint32_t samplers, uint32_t ro_textures,
+                                          uint32_t ro_buffers, uint32_t rw_buffers, uint32_t rw_textures,
+                                          uint32_t uniforms, uint32_t tx, uint32_t ty);
 
     SDL_GPUDevice* dev_ = nullptr;
     int scale_ = 1;
@@ -115,10 +119,12 @@ private:
 
     // PBR Atlas textures (2048x2048 for 1080p, 4096x4096 for 2K/4K, or 4x4 dummy when empty)
     SDL_GPUTexture *atlas_alb_ = nullptr, *atlas_nrm_ = nullptr, *atlas_orm_ = nullptr, *atlas_emi_ = nullptr;
+    SDL_GPUSampler* rf_sampler_ = nullptr;
     int atlas_dim_ = 0;
     uint64_t atlas_gen_ = 0;
 
     ReFrameConfig reframe_;
+    bool reframe_supported_ = false;
     bool reframe_active_ = false;
     TexPack* tex_pack_ = nullptr;
     RfTelemetryHints hints_;
